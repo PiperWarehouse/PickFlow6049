@@ -201,6 +201,7 @@
       <button class="btn" onclick="showCycleCount()" id="cycle-btn" style="font-size:11px;display:none">🔢 Cycle Count</button>
       <button class="btn" onclick="showPendingPutAway()" id="putaway-btn" style="font-size:11px;display:none">📥 Pending Put Away</button>
       <button class="btn" onclick="showLastPutAway()" id="lastputaway-btn" style="font-size:11px;display:none">📋 Last Put Away</button>
+      <button class="btn" onclick="showStagedInventory()" id="staged-btn" style="font-size:11px;display:none">🗂 Staged Inventory</button>
     </div>
     <div class="ticket-list" id="ticket-list">
       <div style="padding:20px;text-align:center;color:var(--text2);font-size:11px;">No tickets yet</div>
@@ -330,7 +331,7 @@ function syncInventoryToFirebase() {
 // ─── AUTO-UPDATE ───────────────────────────────────────────
 // Publishes this build to Firebase; when a newer build is published elsewhere, open
 // clients hard-reload to pick it up (like the Dock Scheduler). BUMP APP_BUILD EVERY RELEASE.
-const APP_BUILD = 84;
+const APP_BUILD = 93;
 const VERSION_PATH = 'appVersion';
 // A downloaded copy opened as a local file (file://) is a TEST build. The LIVE app is served
 // over http(s). A test build NEVER publishes its version or auto-reloads, so opening it to
@@ -506,6 +507,7 @@ function listenToFirebase() {
           const _cy = document.getElementById('cycle-btn'); if(_cy) _cy.style.display='flex';
           const _pa = document.getElementById('putaway-btn'); if(_pa) _pa.style.display='flex';
           const _lp = document.getElementById('lastputaway-btn'); if(_lp) _lp.style.display='flex';
+          const _sg = document.getElementById('staged-btn'); if(_sg) _sg.style.display='flex';
           const _cv = document.getElementById('custview-btn'); if(_cv) _cv.style.display='flex';
           const ds = document.getElementById('data-status');
           if (ds) ds.innerHTML = '<span class="status-dot"></span>DATA LOADED: ' + state.inventory.length + ' RECORDS';
@@ -731,6 +733,8 @@ function updateSidebarActions() {
   if (lpBtn) lpBtn.style.display = state.dataLoaded ? 'flex' : 'none';
   const cvBtn = document.getElementById('custview-btn');
   if (cvBtn) cvBtn.style.display = state.dataLoaded ? 'flex' : 'none';
+  const sgBtn = document.getElementById('staged-btn');
+  if (sgBtn) sgBtn.style.display = state.dataLoaded ? 'flex' : 'none';
 }
 
 // ─── SIDEBAR TABS ─────────────────────────────────────────────────────────────
@@ -1935,6 +1939,8 @@ function processImport(wb) {
 
   buildHelper();
   state.dataLoaded = true;
+  _writeCCInvSnapshot();   // freeze this month's inventory-accuracy snapshot (month-end = last import of the month)
+  _syncStagedDates();      // record first-seen staged date for skids now in -00 bins
   // Save inventory locally and sync to Firebase for all users
   try { localStorage.setItem('pickflow_inv', JSON.stringify(state.inventory)); } catch(e) {}
   try { localStorage.setItem('pickflow_rawinv', JSON.stringify(state.rawInventory)); } catch(e) {}
@@ -3219,7 +3225,7 @@ function renderCCMonthList(monthKey) {
         ${(!isArchived && isAdmin())?`<button onclick="confirmDeleteSession('${s.id}')" style="background:none;border:none;color:var(--danger);cursor:pointer;font-size:13px;padding:0">✕</button>`:(isArchived?`<span style="font-size:9px;color:var(--text2);letter-spacing:1px">ARCHIVED</span>`:'')}
       </div>
       <div style="color:var(--text2);font-size:11px;cursor:pointer" onclick="viewCCSession('${s.id}')">${new Date(s.createdAt).toLocaleString()} · ${s.countedBy}</div>
-      <div style="color:var(--text2);font-size:11px">${locs.length} locations${s.adjustments&&s.adjustments.length?` · <span style="color:var(--accent2)">Adjusted</span>`:''}</div>
+      <div style="color:var(--text2);font-size:11px">${locs.length} locations${s.adjustments&&s.adjustments.length?` · <span style="color:var(--accent2)">Adjusted${s.adjustedBy?' by '+s.adjustedBy:''}${s.adjustedAt?' · '+new Date(s.adjustedAt).toLocaleString():''}</span>`:''}</div>
       ${locsDisp?`<div style="color:var(--text);font-size:10px;margin-top:3px;line-height:1.5;word-break:break-word;background:var(--surface2);border-radius:4px;padding:4px 6px">📍 ${locsDisp}</div>`:''}
     </div>`;}).join('');
   filterCCMonthList();   // re-apply any active search after a month switch
@@ -3248,11 +3254,13 @@ function showCycleCountStart() {
   Promise.all([
     db.ref('cycleCount6049').orderByChild('createdAt').once('value'),
     db.ref('locationList6049').once('value'),
-    db.ref('cycleCountArchive6049').once('value')
-  ]).then(([sessionSnap, locSnap, archiveSnap]) => {
+    db.ref('cycleCountArchive6049').once('value'),
+    db.ref('ccAccSnap6049').once('value')
+  ]).then(([sessionSnap, locSnap, archiveSnap, accSnap]) => {
     const data        = sessionSnap.val() || {};            // live (current-month) sessions
     const archiveData = archiveSnap.val() || {};            // { 'YYYY-MM': { id: session } }
     window._ccArchiveData = archiveData;
+    window._ccAccSnaps = accSnap.val() || {};               // { 'YYYY-MM': {pct,total,ghost,cc,asOf} } month-end inv-accuracy
     // Flatten archived sessions and RECOMBINE with live so all coverage / last-counted / suggested
     // logic below sees the full history exactly as before (archiving only changes where rows live).
     const archivedSessions = [];
@@ -3764,7 +3772,151 @@ function ediSuggestSelect(loc) {
 }
 
 
-function showCCTracker() {
+// ─── STAGED INVENTORY (-00 staging bins) ───────────────────────────────────────
+// Everything sitting in a staging bin (location ends in -00) for THIS facility (22-xx-00).
+// "Date Staged" = the day a skid first appears in a -00 bin, tracked across imports.
+function _stagedSrc(){ return (state.rawInventory && state.rawInventory.length) ? state.rawInventory : (state.inventory||[]); }
+function _isStagedLoc(loc){ return isCCStaging(loc) && !isOtherFacilityLoc(loc); }
+function _skidKey(r){ return (r.skid||r.skidId||'').toString().trim() || (r.sku+'|'+(r.lot||'')+'|'+(r.location||'')); }
+// Read-merge-write the staged-date map: a skid keeps its first-staged date, new skids get the
+// current import date, and skids no longer in a -00 bin are dropped (re-staging later = new date).
+function _syncStagedDates(){
+  if(!db) return;
+  db.ref('stagedDates6049').once('value').then(snap=>{
+    const map = snap.val() || {};
+    const nowTs = state.lastImport || Date.now();
+    const seen = {};
+    _stagedSrc().forEach(r=>{ if(!_isStagedLoc(r.location)) return; const k=_skidKey(r); seen[k]=1; if(!map[k]) map[k]={date:nowTs, sku:r.sku}; });
+    Object.keys(map).forEach(k=>{ if(!seen[k]) delete map[k]; });
+    window._stagedDates = map;
+    db.ref('stagedDates6049').set(map).catch(()=>{});
+  }).catch(()=>{});
+}
+// Ghost and Cycle Count stock is never real staged inventory — exclude by location name or status.
+function _stagedExcluded(r){
+  const L=(r.location||'').toUpperCase(), S=(r.status||'').toUpperCase();
+  return L.includes('GHOST')||L.includes('CYCLE')||L.includes('CYC_CNT')||L.includes('CYC-CNT')||S==='GHOST'||S==='CYCLE COUNT';
+}
+function _stagedRows(){
+  const dates = window._stagedDates || {};
+  const rows = _stagedSrc().filter(r=>_isStagedLoc(r.location) && !_stagedExcluded(r)).map(r=>{
+    const k=_skidKey(r); const d=dates[k] && dates[k].date;
+    return { dateStaged:d||null, customer:(r.customer||'—'), sku:r.sku||'', lot:r.lot||'', skid:(r.skid||r.skidId||''), prod1:(state.skuNames[r.sku]||''), prod2:(r.prodId2||''), qty:(+r.pcs||0), location:r.location||'' };
+  });
+  // Hierarchy: Customer → Location, then SKU, then lot.
+  rows.sort((a,b)=>{ if(a.customer!==b.customer) return (a.customer+'').localeCompare(b.customer+''); if(a.location!==b.location) return a.location.localeCompare(b.location); if(a.sku!==b.sku) return (a.sku+'').localeCompare(b.sku+''); return (a.lot+'').localeCompare(b.lot+''); });
+  return rows;
+}
+function showStagedInventory(){
+  state.currentView='stagedinv';
+  const panel=document.getElementById('main-panel');
+  const render=()=>{
+    const rows=_stagedRows();
+    const totQty=rows.reduce((s,r)=>s+(+r.qty||0),0);
+    const ds=d=>d?new Date(d).toLocaleDateString('en-US'):'—';
+    // Build the hierarchy: Customer → Location, each with skid counts and subtotals.
+    const byCust={}; rows.forEach(r=>{ const c=r.customer||'—'; (byCust[c]=byCust[c]||{}); (byCust[c][r.location]=byCust[c][r.location]||[]).push(r); });
+    const custKeys=Object.keys(byCust).sort((a,b)=>a.localeCompare(b));
+    const locSet=new Set(); rows.forEach(r=>locSet.add(r.location));
+    let body='';
+    custKeys.forEach(c=>{
+      const locs=byCust[c]; const locKeys=Object.keys(locs).sort((a,b)=>a.localeCompare(b));
+      const custRows=locKeys.reduce((a,l)=>a.concat(locs[l]),[]);
+      const custQty=custRows.reduce((s,r)=>s+(+r.qty||0),0);
+      body+=`<tr style="background:var(--accent)"><td colspan="5" style="font-weight:bold;color:#fff;padding:7px 16px">👤 ${c}</td><td style="text-align:right;font-weight:bold;color:#fff;white-space:nowrap;padding:7px 16px">${custRows.length} skid${custRows.length!==1?'s':''}</td><td style="text-align:right;font-weight:bold;color:#fff;white-space:nowrap;padding:7px 16px 7px 28px">${custQty.toLocaleString()}</td></tr>`;
+      locKeys.forEach(loc=>{
+        const g=locs[loc]; const sub=g.reduce((s,r)=>s+(+r.qty||0),0);
+        body+=`<tr style="background:var(--surface2)"><td colspan="5" style="font-weight:bold;color:var(--accent2);padding:6px 16px 6px 28px">📍 ${loc}</td><td style="text-align:right;font-weight:bold;color:var(--text2);white-space:nowrap;padding:6px 16px">${g.length} skid${g.length!==1?'s':''}</td><td style="text-align:right;font-weight:bold;color:var(--accent2);white-space:nowrap;padding:6px 16px 6px 28px">${sub.toLocaleString()}</td></tr>`;
+        g.forEach(r=>{ body+=`<tr>
+          <td style="color:var(--accent)">${r.sku}</td>
+          <td style="color:var(--text2)">${r.lot||'—'}</td>
+          <td style="color:var(--text2)">${r.skid||'—'}</td>
+          <td style="color:var(--text2)">${r.prod1||'—'}</td>
+          <td style="color:var(--text2)">${r.prod2||'—'}</td>
+          <td style="color:var(--text2);white-space:nowrap;padding:5px 16px">${ds(r.dateStaged)}</td>
+          <td style="text-align:right;white-space:nowrap;padding:5px 16px 5px 28px">${r.qty}</td>
+        </tr>`; });
+      });
+    });
+    const html=`
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:8px">
+        <div>
+          <div style="font-size:14px;font-weight:bold;letter-spacing:2px">🗂 STAGED INVENTORY</div>
+          <div style="font-size:11px;color:var(--text2);margin-top:4px">Staging bins (locations ending in -00), grouped by customer → location · ${custKeys.length} customer${custKeys.length!==1?'s':''} · ${locSet.size} location${locSet.size!==1?'s':''} · ${rows.length} skid${rows.length!==1?'s':''} · ${totQty.toLocaleString()} total qty</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-primary" onclick="exportStagedInventoryExcel()" style="font-size:11px">⬇ Export Excel</button>
+        </div>
+      </div>
+      <div style="flex:1;min-height:0;overflow:auto;border:1px solid var(--border);border-radius:8px">
+      <table class="sku-table" style="font-size:11px;margin:0"><thead><tr>
+        ${['SKU','LOT','SKID ID','PRODUCT ID 1','PRODUCT ID 2','DATE STAGED'].map(x=>`<th style="position:sticky;top:0;z-index:3;background:var(--surface);box-shadow:inset 0 -1px 0 var(--border);white-space:nowrap;padding:8px 16px">${x}</th>`).join('')}
+        <th style="position:sticky;top:0;z-index:3;background:var(--surface);box-shadow:inset 0 -1px 0 var(--border);text-align:right;white-space:nowrap;padding:8px 16px 8px 28px">QTY</th>
+      </tr></thead><tbody>`+
+      (rows.length? body : `<tr><td colspan="7" style="text-align:center;color:var(--text2);padding:20px">No inventory is currently staged in -00 bins.</td></tr>`)+
+      `</tbody>${rows.length?`<tfoot><tr><td colspan="6" style="font-weight:bold;text-align:right">TOTAL QTY</td><td style="text-align:right;font-weight:bold;color:var(--accent2)">${totQty.toLocaleString()}</td></tr></tfoot>`:''}</table></div>`;
+    panel.innerHTML='<div class="panel-inner" style="padding:20px;height:100%;display:flex;flex-direction:column;box-sizing:border-box">'+html+'</div>';
+  };
+  if(window._stagedDates){ render(); }
+  else if(db){ panel.innerHTML='<div class="panel-inner" style="padding:20px"><div style="color:var(--text2)">Loading staged inventory...</div></div>';
+    db.ref('stagedDates6049').once('value').then(s=>{ window._stagedDates=s.val()||{}; render(); }).catch(()=>{ window._stagedDates={}; render(); });
+  } else { window._stagedDates={}; render(); }
+}
+function exportStagedInventoryExcel(){
+  const rows=_stagedRows();
+  if(!rows.length){ showAlert('No staged inventory to export.','warning'); return; }
+  const ds=d=>d?new Date(d).toLocaleDateString('en-US'):'';
+  const aoa=[['Customer','Location','SKU','Lot','Skid ID','Product ID 1','Product ID 2','Date Staged','QTY']];
+  rows.forEach(r=>aoa.push([r.customer, r.location, r.sku, r.lot, r.skid, r.prod1, r.prod2, ds(r.dateStaged), r.qty]));
+  const wb=XLSX.utils.book_new(); const ws=XLSX.utils.aoa_to_sheet(aoa);
+  ws['!cols']=[{wch:16},{wch:12},{wch:14},{wch:16},{wch:16},{wch:24},{wch:14},{wch:12},{wch:8}];
+  XLSX.utils.book_append_sheet(wb,ws,'Staged Inventory');
+  const d=new Date(),p=n=>String(n).padStart(2,'0');
+  XLSX.writeFile(wb,`Staged_Inventory_6049_${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}.xlsx`);
+}
+
+// ── Monthly inventory-accuracy snapshots ──────────────────────────────────────
+// Inventory accuracy (ghost/cycle %) is a point-in-time metric of the CURRENTLY loaded
+// inventory. To show it on an archived month, we freeze the value at month-end: every
+// import writes the current month's snapshot (overwriting, so the LAST import of the month
+// — the month-end file — is what persists). Archived months then read their stored snapshot.
+function _writeCCInvSnapshot(monthKey){
+  if(!db) return;
+  monthKey = monthKey || ccMonthKey(Date.now());
+  const s = inventoryAccuracyStats();
+  if(s.pct===null) return;
+  const rec = { pct:s.pct, total:s.total, ghost:s.ghost, cc:s.cc, asOf:Date.now() };
+  db.ref('ccAccSnap6049/'+monthKey).set(rec).catch(()=>{});
+  window._ccAccSnaps = window._ccAccSnaps || {}; window._ccAccSnaps[monthKey] = rec;
+}
+// Manual capture: freeze the CURRENTLY LOADED inventory's accuracy as the viewed month's
+// snapshot. Used to backfill a month whose snapshot predates this feature (its month-end
+// file must be the inventory currently loaded).
+function saveCCInvSnapshot(monthKey){
+  if(!db){ showAlert('Not connected to database.','warning'); return; }
+  const s = inventoryAccuracyStats();
+  if(s.pct===null){ showAlert('No inventory is loaded to snapshot.','warning'); return; }
+  _writeCCInvSnapshot(monthKey);
+  showAlert('Inventory accuracy snapshot saved for '+ccMonthLabel(monthKey)+' — '+s.pct.toFixed(1)+'%.','success');
+  showCCTracker(monthKey);
+}
+
+// Resolve the cycle-count sessions for a given month (current OR archived) for the tracker/report.
+// Prefers the in-memory cache built by showCycleCountStart (includes archived months); falls back
+// to a direct live+archive Firebase read if the cache isn't populated yet.
+function _ccTrackerSessions(monthKey, monthStart, monthEnd, cb){
+  const cache = window._ccSessionsByMonth;
+  if (cache) { cb(((cache[monthKey]||[]).slice()).sort((a,b)=>a.createdAt-b.createdAt)); return; }
+  if (!db) { cb([]); return; }
+  Promise.all([ db.ref('cycleCount6049').once('value'), db.ref('cycleCountArchive6049').once('value') ])
+    .then(([liveS, archS]) => {
+      const all = Object.values(liveS.val()||{});
+      const ad = archS.val()||{}; Object.keys(ad).forEach(mk=>Object.values(ad[mk]||{}).forEach(s=>all.push(s)));
+      cb(all.filter(s=>s.createdAt>=monthStart&&s.createdAt<=monthEnd).sort((a,b)=>a.createdAt-b.createdAt));
+    }).catch(()=>cb([]));
+}
+
+function showCCTracker(monthKey) {
   state.currentView = 'cctracker';
   const panel = document.getElementById('main-panel');
   panel.innerHTML = '<div class="panel-inner" style="padding:20px"><div style="color:var(--text2)">Loading tracker...</div></div>';
@@ -3776,14 +3928,20 @@ function showCCTracker() {
   const allLocs     = [...locSet2].sort();
   const storageLocs = allLocs.filter(l => !isCCStaging(l) && !isOtherFacilityLoc(l) && !SKIP_LOCS.some(p=>l.toUpperCase().includes(p.toUpperCase())));
 
-  const now = new Date();
-  const year  = now.getFullYear();
-  const month = now.getMonth();
-  const monthName = now.toLocaleDateString('en-US',{month:'long',year:'numeric'});
+  // Month selection: default to the current month, but any month with history can be viewed/printed.
+  const now       = new Date();
+  const curKey    = window._ccCurMonthKey || ccMonthKey(Date.now());
+  monthKey        = monthKey || curKey;
+  const isCurrent = (monthKey === curKey);
+  const monthKeys = (function(){ const ks=new Set(Object.keys(window._ccSessionsByMonth||{})); ks.add(curKey); ks.add(monthKey); return [...ks].sort().reverse(); })();
+  const _mp   = monthKey.split('-');
+  const year  = +_mp[0];
+  const month = +_mp[1] - 1;
+  const monthName = new Date(year, month, 1).toLocaleDateString('en-US',{month:'long',year:'numeric'});
   const monthStart = new Date(year, month, 1).getTime();
   const monthEnd   = new Date(year, month+1, 0, 23,59,59).getTime();
   const lastDay    = new Date(year, month+1, 0).getDate();
-  const today      = now.getDate();
+  const today      = isCurrent ? now.getDate() : (lastDay + 1);   // archived month: every work day already passed
 
   // Working days in month & remaining
   function isWorkday(y, m, d) {
@@ -3799,11 +3957,7 @@ function showCCTracker() {
   }
   const passedWorkDays = totalWorkDays - remainWorkDays;
 
-  if (!db) { panel.innerHTML = '<div class="panel-inner" style="padding:20px"><div class="alert alert-warning">Not connected to database.</div></div>'; return; }
-
-  db.ref('cycleCount6049').orderByChild('createdAt').once('value', snap => {
-    const data = snap.val() || {};
-    const sessions = Object.values(data).filter(s=>s.createdAt>=monthStart&&s.createdAt<=monthEnd).sort((a,b)=>a.createdAt-b.createdAt);
+  _ccTrackerSessions(monthKey, monthStart, monthEnd, function(sessions){
 
     // Build per-location count map: loc → array of dates counted
     const locDates = {};
@@ -3820,8 +3974,11 @@ function showCCTracker() {
     const pct = storageLocs.length > 0 ? Math.round(countedLocs.length/storageLocs.length*100) : 0;
     const pctColor = pct>=100?'var(--accent2)':pct>=50?'var(--warning)':'var(--danger)';
     const wdColor  = remainWorkDays<=3?'var(--danger)':remainWorkDays<=7?'var(--warning)':'var(--accent2)';
-    const invAcc   = inventoryAccuracyStats().pct;
+    // Current month → live accuracy; archived month → its stored month-end snapshot (if captured).
+    const _snapRec = (window._ccAccSnaps||{})[monthKey];
+    const invAcc   = isCurrent ? inventoryAccuracyStats().pct : (_snapRec ? _snapRec.pct : null);
     const invAccColor = invAcc===null?'var(--text2)':invAcc>=98?'var(--accent2)':invAcc>=95?'var(--warning)':'var(--danger)';
+    const invAccNote = (!isCurrent && _snapRec && _snapRec.asOf) ? ('snapshot '+new Date(_snapRec.asOf).toLocaleDateString('en-US')) : (!isCurrent && !_snapRec ? 'no snapshot — use 📸 below' : '');
 
     // Build calendar day headers
     const calDays = [];
@@ -3831,10 +3988,14 @@ function showCCTracker() {
     let html = `
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:8px">
       <div>
-        <div style="font-size:14px;font-weight:bold;letter-spacing:2px">📊 CYCLE COUNT TRACKER — ${monthName.toUpperCase()}</div>
-        <div style="font-size:11px;color:var(--text2);margin-top:4px">All locations must be counted at least once this month</div>
+        <div style="font-size:14px;font-weight:bold;letter-spacing:2px">📊 CYCLE COUNT TRACKER — ${monthName.toUpperCase()}${isCurrent?'':' <span style="font-size:10px;color:var(--warning);letter-spacing:1px">(ARCHIVED)</span>'}</div>
+        <div style="font-size:11px;color:var(--text2);margin-top:4px">${isCurrent?'All locations must be counted at least once this month':'Archived month — counted locations &amp; session accuracy are historical. Inventory accuracy reflects live inventory, so it shows only for the current month.'}</div>
       </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <select onchange="if(this.value)showCCTracker(this.value)" title="View another month" style="font-size:11px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text);font-family:var(--font);outline:none">
+          ${monthKeys.map(k=>`<option value="${k}"${k===monthKey?' selected':''}>${ccMonthLabel(k)}${k===curKey?' (current)':''}</option>`).join('')}
+        </select>
+        <button class="btn" onclick="saveCCInvSnapshot('${monthKey}')" title="Capture the currently loaded inventory's accuracy as ${monthName}'s month-end snapshot" style="font-size:11px">📸 Save Inv Snapshot</button>
         <button class="btn" onclick="exportCCTrackerReport()" style="font-size:11px;background:var(--accent);color:#fff;border-color:var(--accent)">🖨 Print Report</button>
         <button class="btn" onclick="showCycleCountStart()" style="font-size:11px">← Back to Count</button>
       </div>
@@ -3847,7 +4008,7 @@ function showCCTracker() {
         {l:'COUNTED', v:countedLocs.length, c:'var(--accent2)'},
         {l:'REMAINING', v:uncountedLocs.length, c:uncountedLocs.length>0?'var(--danger)':'var(--accent2)'},
         {l:'% COMPLETE', v:pct+'%', c:pctColor},
-        {l:'INV ACCURACY', v:invAcc!==null?invAcc.toFixed(1)+'%':'—', c:invAccColor},
+        {l:'INV ACCURACY', v:(invAcc!==null?invAcc.toFixed(1)+'%':'—')+(invAccNote?`<div style="font-size:8px;color:var(--text2);font-weight:normal;letter-spacing:0;margin-top:3px">${invAccNote}</div>`:''), c:invAccColor},
         {l:'WORK DAYS DONE', v:passedWorkDays+'/'+totalWorkDays, c:'var(--text2)'},
         {l:'WORK DAYS LEFT', v:remainWorkDays, c:wdColor}
       ].map(x=>`
@@ -3964,7 +4125,7 @@ function exportCCTrackerReport() {
     return {
       id: s.id, date: new Date(s.createdAt).toLocaleDateString('en-US'),
       by: s.counterName || s.countedBy || '', locs, binPct, countPct, net,
-      adjusted: (s.adjustments && s.adjustments.length) ? 'Yes' : '—'
+      adjusted: (s.adjustments && s.adjustments.length) ? (s.adjustedBy || 'Yes') : '—'
     };
   });
   const aggBin   = aggLines > 0 ? (aggAccurate / aggLines * 100) : 100;
@@ -3985,7 +4146,7 @@ function exportCCTrackerReport() {
         <thead><tr>
           <th>Session</th><th>Date</th><th>Counter</th>
           <th class="num">Locations</th><th class="num">Bin Acc.</th>
-          <th class="num">Count Acc.</th><th class="num">Net Var.</th><th>Adjusted</th>
+          <th class="num">Count Acc.</th><th class="num">Net Var.</th><th>Adjusted By</th>
         </tr></thead>
         <tbody>
           ${sessionRows.map(r => `<tr>
@@ -4039,8 +4200,8 @@ function exportCCTrackerReport() {
       @media print{.noprint{display:none}body{margin:.5in}}
     </style></head><body>
     <div class="toolbar noprint"><button onclick="window.print()">🖨 Print</button></div>
-    <h1>PickFlow 6021 — Cycle Count Report</h1>
-    <div class="sub">Greensboro · ${T.monthName} · Generated ${new Date(T.generatedAt).toLocaleString()}</div>
+    <h1>PickFlow 6049 — Cycle Count Report</h1>
+    <div class="sub">Fulton · ${T.monthName} · Generated ${new Date(T.generatedAt).toLocaleString()}</div>
     <div class="cards">${cards}</div>
     <div class="bar"><div></div></div>
     <div class="sub">${T.passedWorkDays}/${T.totalWorkDays} work days elapsed · ${T.remainWorkDays} remaining</div>
@@ -4188,7 +4349,7 @@ function loadCCHistory(inline=false) {
           ${isAdmin()?`<button onclick="confirmDeleteSession('${s.id}')" title="Delete" style="background:none;border:none;color:var(--danger);cursor:pointer;font-size:13px;padding:0">✕</button>`:''}
         </div>
         <div style="color:var(--text2);font-size:11px;cursor:pointer" onclick="viewCCSession('${s.id}')">${new Date(s.createdAt).toLocaleString()} · ${s.countedBy}</div>
-        <div style="color:var(--text2);font-size:11px">${(s.locations||[]).length} locations${s.adjustments&&s.adjustments.length?` · <span style="color:var(--accent2)">Adjusted</span>`:''}</div>
+        <div style="color:var(--text2);font-size:11px">${(s.locations||[]).length} locations${s.adjustments&&s.adjustments.length?` · <span style="color:var(--accent2)">Adjusted${s.adjustedBy?' by '+s.adjustedBy:''}${s.adjustedAt?' · '+new Date(s.adjustedAt).toLocaleString():''}</span>`:''}</div>
       </div>`).join('');
   });
 }
@@ -4588,7 +4749,7 @@ function showCCReport(session) {
     <div>
       <div style="font-size:14px;font-weight:bold;color:var(--accent);letter-spacing:1px">${session.id}</div>
       <div style="font-size:11px;color:var(--text2)">${new Date(session.createdAt).toLocaleString()} · Created by ${session.countedBy}${session.counterName?` · <span style="color:var(--accent)">Counter: ${session.counterName}</span>`:''}
-        ${hasAdj?` · <span style="color:var(--accent2)">✓ Adjustments entered</span>`:` · <span style="color:var(--warning)">Pending adjustments</span>`}
+        ${hasAdj?` · <span style="color:var(--accent2)">✓ Adjustments entered${session.adjustedBy?' by '+session.adjustedBy:''}${session.adjustedAt?' · '+new Date(session.adjustedAt).toLocaleString():''}</span>`:` · <span style="color:var(--warning)">Pending adjustments</span>`}
       </div>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -4871,7 +5032,7 @@ function showCCAdjustments(sessionId) {
       <label style="font-size:11px;font-weight:700;letter-spacing:1px;color:var(--accent);text-transform:uppercase;white-space:nowrap">Counter Name</label>
       <input id="adj-counter-name" type="text" placeholder="Who physically counted?" value="${(session.counterName||'').replace(/"/g,'&quot;')}"
         style="flex:1;min-width:180px;padding:7px 12px;border:1.5px solid var(--accent);border-radius:7px;font-family:var(--font);font-size:13px;font-weight:700;background:var(--surface);color:var(--text);outline:none">
-      <span style="font-size:10px;color:var(--text2)">Saved with the adjustments. Created by: ${session.countedBy||'—'}</span>
+      <span style="font-size:10px;color:var(--text2)">Saved with the adjustments. Created by: ${session.countedBy||'—'}${session.adjustedBy?' · Adjusted by: '+session.adjustedBy:''}${session.adjustedAt?' · '+new Date(session.adjustedAt).toLocaleString():''}</span>
     </div>
 
     <!-- Summary bar -->
@@ -5175,15 +5336,21 @@ function saveAdjustments() {
   const counterName = ((document.getElementById('adj-counter-name')||{}).value||'').trim();
 
   const base = session._dbPath || ('cycleCount6049/'+session.id);   // archived (prior-month) sessions write back to their archive path
+  const adjBy = _who();           // the logged-in user entering the adjustments
+  const adjAt = Date.now();
   const updates = {};
   updates[base+'/adjustments'] = adjustments;
   updates[base+'/counterName'] = counterName;
+  updates[base+'/adjustedBy']  = adjBy;
+  updates[base+'/adjustedAt']  = adjAt;
 
   db.ref().update(updates)
     .then(() => {
-      showAlert('✓ Adjustments saved.','success');
+      showAlert('✓ Adjustments saved by '+adjBy+'.','success');
       session.adjustments = adjustments;
       session.counterName = counterName;
+      session.adjustedBy  = adjBy;
+      session.adjustedAt  = adjAt;
       window._ccLastSession = session;
     })
     .catch(err => showAlert('Error: '+err.message,'danger'));
