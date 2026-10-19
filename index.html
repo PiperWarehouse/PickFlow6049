@@ -331,7 +331,7 @@ function syncInventoryToFirebase() {
 // ─── AUTO-UPDATE ───────────────────────────────────────────
 // Publishes this build to Firebase; when a newer build is published elsewhere, open
 // clients hard-reload to pick it up (like the Dock Scheduler). BUMP APP_BUILD EVERY RELEASE.
-const APP_BUILD = 93;
+const APP_BUILD = 95;
 const VERSION_PATH = 'appVersion';
 // A downloaded copy opened as a local file (file://) is a TEST build. The LIVE app is served
 // over http(s). A test build NEVER publishes its version or auto-reloads, so opening it to
@@ -413,6 +413,8 @@ function listenToFirebase() {
       state.lastImport = ts;
       updateImportStamp();
     }
+  });
+  db.ref('importStamps').on('value', snap => { state.importStamps = snap.val() || {};
   });
 
   db.ref('settings').on('value', snap => {
@@ -552,6 +554,7 @@ let state = {
   activeTicket: null,
   importMode: 'data',
   lastImport: null,
+  importStamps: {},
   currentUser: null,
   sidebarTab: 'open',
   eodTime: '17:00',
@@ -1133,6 +1136,23 @@ function rebuildHelper() {
 }
 
 // ─── IMPORT ───────────────────────────────────────────────────────────────────
+// Per-file import stamps: who imported each file type and when (shown in the Import Data modal).
+function recordImportStamp(type){
+  const rec = { at: Date.now(), by: (typeof _who==='function'?_who():'') };
+  state.importStamps = state.importStamps || {};
+  state.importStamps[type] = rec;
+  if (db) db.ref('importStamps/'+type).set(rec).catch(()=>{});
+}
+function ipStampHtml(type){
+  const s = (state.importStamps||{})[type];
+  return s && s.at ? '<div style="color:var(--accent);font-size:10px;margin-top:3px">Last import: '+new Date(s.at).toLocaleString()+(s.by?' \u00b7 '+s.by:'')+'</div>' : '';
+}
+function importedCustomersHtml(){
+  const inv = (state.rawInventory&&state.rawInventory.length)?state.rawInventory:(state.inventory||[]); if(!inv.length) return '';
+  const counts={}; inv.forEach(r=>{ const c=((r.customer||'').toString().trim())||'(blank)'; counts[c]=(counts[c]||0)+1; });
+  const names=Object.keys(counts).sort();
+  return '<div style="margin-top:5px;font-size:10px;color:var(--text2);line-height:1.5"><span style="color:var(--accent2);font-weight:bold">Loaded for:</span> '+names.map(c=>c+' ('+counts[c].toLocaleString()+')').join(' \u00b7 ')+'</div>';
+}
 function showImport() {
   const qtyLoaded = Object.keys(state.qtyGuide).length > 0;
   document.getElementById('modal-container').innerHTML = `
@@ -1145,15 +1165,15 @@ function showImport() {
         <div style="display:flex;flex-direction:column;gap:8px;margin:16px 0">
           <label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;padding:10px;border:1px solid var(--border);border-radius:6px;font-size:12px;">
             <input type="radio" name="itype" value="data" ${qtyLoaded?'checked':''} style="margin-top:2px">
-            <div><div style="color:var(--text)">Daily Inventory File</div><div style="color:var(--text2);font-size:11px;">Electrolit or Nexus export — customer is read from the file; replaces only that customer's on-hand, others untouched</div></div>
+            <div style="flex:1"><div style="color:var(--text)">Daily Inventory File</div><div style="color:var(--text2);font-size:11px;">Electrolit or Nexus export — customer is read from the file; replaces only that customer's on-hand, others untouched</div>${ipStampHtml('data')}${importedCustomersHtml()}</div>
           </label>
           <label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;padding:10px;border:1px solid var(--border);border-radius:6px;font-size:12px;">
             <input type="radio" name="itype" value="qty" ${!qtyLoaded?'checked':''} style="margin-top:2px">
-            <div><div style="color:var(--text)">QTY Guide File</div><div style="color:var(--text2);font-size:11px;">Pallet quantities per SKU — saved permanently</div></div>
+            <div style="flex:1"><div style="color:var(--text)">QTY Guide File</div><div style="color:var(--text2);font-size:11px;">Pallet quantities per SKU — saved permanently</div>${ipStampHtml('qty')}</div>
           </label>
           <label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;padding:10px;border:1px solid var(--border);border-radius:6px;font-size:12px;">
             <input type="radio" name="itype" value="capref" style="margin-top:2px">
-            <div><div style="color:var(--text)">Location Capacity Reference</div><div style="color:var(--text2);font-size:11px;">Max pallet capacity per location (Col F: Location, Col H: Capacity) — saved permanently</div></div>
+            <div style="flex:1"><div style="color:var(--text)">Location Capacity Reference</div><div style="color:var(--text2);font-size:11px;">Max pallet capacity per location (Col F: Location, Col H: Capacity) — saved permanently</div>${ipStampHtml('capref')}</div>
           </label>
           ${isAdmin() ? `
           <label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;padding:10px;border:1px solid var(--border);border-radius:6px;font-size:12px;">
@@ -1755,7 +1775,7 @@ function processImport(wb) {
     if (!loaded) { showAlert('No valid location/capacity rows found.','warning'); return; }
     if (!db) { showAlert('No database connection.','danger'); return; }
     db.ref('capacityRef').set(state.capacityRef)
-      .then(()=>{ showAlert('✓ Capacity reference loaded — '+loaded+' locations.','success'); if(document.getElementById('cap-filter-loc')) showLocationCapacity(); })
+      .then(()=>{ showAlert('✓ Capacity reference loaded — '+loaded+' locations.','success'); recordImportStamp('capref'); if(document.getElementById('cap-filter-loc')) showLocationCapacity(); })
       .catch(e=>showAlert('Error: '+e.message,'danger'));
     return;
   }
@@ -1786,6 +1806,7 @@ function processImport(wb) {
     syncQtyGuideToFirebase();
     syncQtyGuideToFirebase();
     showAlert('✓ QTY Guide loaded — ' + Object.keys(state.qtyGuide).length + ' SKUs saved to all users.', 'success');
+    recordImportStamp('qty');
     // If inventory already loaded, rebuild helper now
     if (state.inventory.length > 0) {
       buildHelper();
@@ -1947,6 +1968,7 @@ function processImport(wb) {
   state.lastImport = Date.now();
   commitInventoryFresh6049(replaceSet);
   db.ref('lastImport').set(state.lastImport).catch(e=>{});
+  recordImportStamp('data');
   document.getElementById('new-ticket-btn').disabled = false;
   document.getElementById('preview-btn').disabled = false;
   document.getElementById('rebuild-btn').style.display = 'flex';
