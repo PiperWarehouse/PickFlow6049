@@ -331,7 +331,7 @@ function syncInventoryToFirebase() {
 // ─── AUTO-UPDATE ───────────────────────────────────────────
 // Publishes this build to Firebase; when a newer build is published elsewhere, open
 // clients hard-reload to pick it up (like the Dock Scheduler). BUMP APP_BUILD EVERY RELEASE.
-const APP_BUILD = 95;
+const APP_BUILD = 96;
 const VERSION_PATH = 'appVersion';
 // A downloaded copy opened as a local file (file://) is a TEST build. The LIVE app is served
 // over http(s). A test build NEVER publishes its version or auto-reloads, so opening it to
@@ -944,54 +944,93 @@ function getEasternTZ() {
   return now.getTimezoneOffset() < Math.max(jan,jul) ? 'EDT' : 'EST';
 }
 
-let eodFired = false; // Prevent multiple firings in same minute
+// ─── EOD auto-archive (catch-up aware) ───────────────────────────────────────
+// Archives PRINTED pick tickets at the configured Eastern EOD time. Works off the MOST
+// RECENT EOD boundary that has already passed (not just "after EOD today"), so a day that
+// was missed — e.g. nobody open between EOD and midnight — is swept up the next time any
+// client opens, while today's tickets still wait for today's EOD. The archive runs as a
+// system action (no admin gate — a non-admin client open at EOD must still archive). The
+// Firebase lock is an object {at,by,done}: it elects one client per cutoff day and self-
+// heals if a holder claims it but never finishes (stale after EOD_LOCK_STALE_MS); its new
+// key format also sidesteps any leftover boolean lock from the previous build.
+const EOD_LOCK_STALE_MS = 120000;   // 2 min
+// Eastern calendar/clock parts for an instant (read straight from Intl — no shifted-Date math).
+function _easternParts(date){
+  const ps = new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',hour12:false,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'})
+    .formatToParts(date).reduce((a,p)=>{ if(p.type!=='literal') a[p.type]=p.value; return a; },{});
+  return { y:+ps.year, mo:+ps.month, d:+ps.day, h:(+ps.hour)%24, mi:+ps.minute };
+}
+// Real epoch ms for an Eastern wall-clock (handles EST/EDT via the offset at that instant).
+function _easternWallToEpoch(y,mo,d,h,mi){
+  const guess = Date.UTC(y,mo-1,d,h,mi,0);
+  const ps = new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',hour12:false,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'})
+    .formatToParts(new Date(guess)).reduce((a,p)=>{ if(p.type!=='literal') a[p.type]=p.value; return a; },{});
+  const asUTC = Date.UTC(+ps.year,+ps.month-1,+ps.day,(+ps.hour)%24,+ps.minute,+ps.second);
+  return guess - (asUTC - guess);
+}
+// The most recent EOD boundary (Eastern h:m) already in the past, as epoch ms.
+function _eodCutoffMs(h,m){
+  const now = Date.now();
+  const p = _easternParts(new Date(now));
+  let cut = _easternWallToEpoch(p.y,p.mo,p.d,h,m);
+  if (cut > now){ const y=_easternParts(new Date(now-24*60*60*1000)); cut=_easternWallToEpoch(y.y,y.mo,y.d,h,m); }
+  return cut;
+}
+// When a ticket became eligible to archive: when printed, else when created.
+function _ticketArchiveBasisMs(t){
+  if (t && t.stamps && t.stamps.printed && t.stamps.printed.at) return t.stamps.printed.at;
+  if (t && t.created) return t.created;
+  return 0;
+}
+// Archive every PRINTED ticket whose basis time is on/before the cutoff; keep the rest.
+function archiveDueTickets(cutMs){
+  const due=[], keep=[];
+  (state.tickets||[]).forEach(function(t){
+    if (ticketStageInfo(t).label==='PRINTED' && _ticketArchiveBasisMs(t) <= cutMs) due.push(t); else keep.push(t);
+  });
+  if (!due.length) return 0;
+  due.forEach(function(t){ t.archivedAt=Date.now(); t.archivedBy='EOD Auto'; state.archivedTickets.push(t); });
+  state.tickets=keep;
+  if (state.activeTicket && !keep.some(function(t){return t.id===state.activeTicket;})) state.activeTicket=null;
+  const seen={}, cutoff=Date.now()-(30*24*60*60*1000);
+  state.archivedTickets=state.archivedTickets.filter(function(t){
+    if (!t || (t.archivedAt||0) <= cutoff) return false;
+    if (seen[t.id]) return false; seen[t.id]=1; return true;
+  });
+  saveState(); syncArchiveToFirebase(); updateTicketList();
+  if (state.currentView==='dashboard') showDashboard();
+  return due.length;
+}
+function eodCheck(){
+  if (!state.eodEnabled || !state.currentUser || !state.eodTime) return;
+  const parts = state.eodTime.split(':').map(Number);
+  const h = parts[0], m = parts[1];
+  if (isNaN(h) || isNaN(m)) return;
+  const cutMs = _eodCutoffMs(h,m);
+  const due = (state.tickets||[]).filter(function(t){ return ticketStageInfo(t).label==='PRINTED' && _ticketArchiveBasisMs(t) <= cutMs; });
+  if (!due.length) return;                                 // nothing past the cutoff → done
+  if (!db){ archiveDueTickets(cutMs); return; }            // offline: archive locally
+  const cd = _easternParts(new Date(cutMs)), p2=function(n){return String(n).padStart(2,'0');};
+  const lockKey = 'eod_'+cd.y+'-'+p2(cd.mo)+'-'+p2(cd.d)+'_'+state.eodTime.replace(':','-');
+  db.ref('eodLock/'+lockKey).transaction(function(cur){
+    const now=Date.now();
+    if (cur===null) return { at:now, by:(state.currentUser&&state.currentUser.name)||'EOD Auto', done:false };
+    if (cur && cur.done===true) return undefined;                           // already completed → abort
+    if (cur && cur.at && (now-cur.at) < EOD_LOCK_STALE_MS) return undefined; // fresh holder working → abort
+    return { at:now, by:(state.currentUser&&state.currentUser.name)||'EOD Auto', done:false };  // stale → take over
+  }).then(function(r){
+    const v=r.committed && r.snapshot ? r.snapshot.val() : null;
+    if (v && v.done===false){
+      const n=archiveDueTickets(cutMs);
+      db.ref('eodLock/'+lockKey).update({ done:true, at:Date.now() }).catch(function(){});
+      if (n) showAlert('EOD: '+n+' printed ticket'+(n===1?'':'s')+' auto-archived.','success');
+    }
+  }).catch(function(){});
+}
 function setupEodTimer() {
   if (eodTimer) clearInterval(eodTimer);
-  eodFired = false;
-  let lastCheckedDay = '';
-
-  eodTimer = setInterval(() => {
-    if (!state.eodEnabled) return;
-    if (!state.currentUser) return;
-    if (!state.eodTime) return;
-
-    const eastern = getEasternTime();
-    const [h, m] = state.eodTime.split(':').map(Number);
-    const nowH = eastern.getHours();
-    const nowM = eastern.getMinutes();
-    const todayKey = eastern.toLocaleDateString('en-US') + '_' + state.eodTime;
-
-    // Reset fired flag each new day
-    if (lastCheckedDay && lastCheckedDay !== eastern.toLocaleDateString('en-US')) {
-      eodFired = false;
-    }
-    lastCheckedDay = eastern.toLocaleDateString('en-US');
-
-    // Fire if at or past the target time and not already fired today
-    // (catches delayed/throttled intervals that miss the exact minute)
-    const totalNow    = nowH * 60 + nowM;
-    const totalTarget = h * 60 + m;
-    if (totalNow >= totalTarget && !eodFired) {
-      eodFired = true;
-      if (!db) {
-        // No Firebase - just archive directly if admin
-        if (isAdmin()) { archiveAll(true); showAlert('EOD: Tickets auto-archived.', 'success'); }
-        return;
-      }
-      const eodKey = 'eod_' + todayKey.replace(/[/:]/g, '-').replace(/\s/g, '_');
-      db.ref('eodLock/' + eodKey).transaction(current => {
-        if (current === null) return true; // claim lock
-        return undefined; // already fired
-      }).then(result => {
-        if (result.committed) {
-          archiveAll(true);
-          showAlert('EOD: All tickets auto-archived at ' + state.eodTime + ' ET', 'success');
-        }
-      }).catch(() => {
-        if (isAdmin()) { archiveAll(true); showAlert('EOD: Tickets auto-archived.', 'success'); }
-      });
-    }
-  }, 5000); // Check every 5 seconds for reliability
+  eodTimer = setInterval(eodCheck, 20000);
+  eodCheck();   // run immediately — catch up if the app opened after a missed EOD
 }
 
 function showArchiveSettings() {
