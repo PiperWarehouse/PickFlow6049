@@ -331,7 +331,7 @@ function syncInventoryToFirebase() {
 // ─── AUTO-UPDATE ───────────────────────────────────────────
 // Publishes this build to Firebase; when a newer build is published elsewhere, open
 // clients hard-reload to pick it up (like the Dock Scheduler). BUMP APP_BUILD EVERY RELEASE.
-const APP_BUILD = 99;
+const APP_BUILD = 101;
 const VERSION_PATH = 'appVersion';
 // A downloaded copy opened as a local file (file://) is a TEST build. The LIVE app is served
 // over http(s). A test build NEVER publishes its version or auto-reloads, so opening it to
@@ -6541,8 +6541,8 @@ function _elxExplode(matchedRows){
     const net=m?m[1]:null, gross=m?m[2]:null, cases=m?m[3]:null;
     const pcs=(cases!=null)?cases:r.bpp;
     for(let p=0;p<(r.tarimas>0?r.tarimas:0);p++){
-      lines.push({ sku:r.material, productId:productId, lot:r.lote, pcs:pcs,
-                   net:(net==null?'':net), gross:(gross==null?'':gross), entrega:r.entrega, unknownSku:!m });
+      lines.push(_elxStampExp({ sku:r.material, productId:productId, lot:r.lote, pcs:pcs,
+                   net:(net==null?'':net), gross:(gross==null?'':gross), entrega:r.entrega, unknownSku:!m }));
     }
   });
   return lines;
@@ -6669,7 +6669,7 @@ function _elxExportAoa(load, expDate){
   ];
   rows.forEach(function(r){
     aoa.push([ r.sku, r.productId, r.lot, load.po, load.po, (r.net===''?0:r.net), (r.gross===''?0:r.gross),
-               'SKID', 0, r.pcs, 0, (r.expSerial ? r.expSerial : expDate) ]);
+               'SKID', 0, r.pcs, 0, (r.expSerial ? r.expSerial : (_wacoBatchExp(r.lot).serial || expDate)) ]);
   });
   return aoa;
 }
@@ -6937,7 +6937,7 @@ function _larImport(ev){
 // Batch e.g. "WA26U0102": plant letters, 2-digit year (26->2026), month letter, then lot detail.
 // WACO_MON maps the month letter -> month number (1-12). Left blank until the plant legend is
 // confirmed; an unknown/blank month yields no exp date (export falls back to today, as before).
-const WACO_MON = {};
+const WACO_MON = { E:1, F:2, M:3, A:4, Y:5, J:6, U:7, G:8, S:9, T:10, N:11, D:12 };
 function _wacoBatchExp(batch){
   const str=String(batch==null?'':batch).trim().toUpperCase();
   const m=str.match(/^[A-Z]{1,3}(\d{2})([A-Z])/);
@@ -6949,6 +6949,11 @@ function _wacoBatchExp(batch){
   return { year:year, month:month, serial:serial, label:(month)+'/'+year };
 }
 // Parse a Waco packing-list workbook: each sheet/tab becomes one load.
+// Electrolit's expiration date is encoded in the lot/batch (plant + 2-digit year + month letter).
+// Stamp expSerial + expLabel onto a row from its lot so EVERY Electrolit load-creation path
+// (Concentrado search, Del Bravo, BOL OCR, Waco, grid edits) auto-populates the exp date.
+// No-op when the lot is blank or doesn't decode, so manual/placeholder lots are left alone.
+function _elxStampExp(row){ if(!row) return row; var e=_wacoBatchExp(row.lot); if(e&&e.serial){ row.expSerial=e.serial; row.expLabel=e.label; } return row; }
 function _wacoParse(data){
   const wb=XLSX.read(data,{type:'array'});
   const out=[];
@@ -6967,6 +6972,7 @@ function _wacoParse(data){
     const packingList=String(hval('Packing List No.')||'').trim();
     const carrier=String(hval('Carrier')||'').trim();
     const seal=String(hval('Seal No.')||'').trim();
+    const trailer=String(hval('Trailer No.')||'').trim();
     let hr=-1;
     for(let r=0;r<aoa.length;r++){ if(String(cell(r,0)).trim()==='#' && /handling/i.test(String(cell(r,1)))){ hr=r; break; } }
     const rows=[];
@@ -6980,7 +6986,7 @@ function _wacoParse(data){
         rows.push({ handlingUnit:hu, sku:sku, desc:desc, batch:batch });
       }
     }
-    out.push({ tab:sn, custPO:custPO, salesOrder:salesOrder, packingList:packingList, carrier:carrier, seal:seal, rows:rows });
+    out.push({ tab:sn, custPO:custPO, salesOrder:salesOrder, packingList:packingList, carrier:carrier, seal:seal, trailer:trailer, rows:rows });
   });
   return out;
 }
@@ -6997,7 +7003,7 @@ function _wacoBuildLoad(t){
                 skid:pr.handlingUnit, expSerial:exp.serial, expLabel:exp.label, unknownSku:!m });
   });
   return { order:t.salesOrder, po:t.custPO, multiPo:false, pos:[t.custPO], supplier:'WACO',
-           header:{ receiver:'ELECTROLIT', invoice:t.custPO, truck:'' },
+           header:{ receiver:'ELECTROLIT', invoice:t.custPO, truck:t.trailer||'' },
            waco:{ packingList:t.packingList, carrier:t.carrier, seal:t.seal },
            rows:rows, createdAt:0 };
 }
@@ -7220,6 +7226,7 @@ function _elxEdit(idx, ri, field, val, commit){
   const row=load.rows[ri];
   row[field] = numeric[field] ? _ediNum(val) : val;
   if(field==='sku') row.unknownSku = !_elxMaster(String(val==null?'':val).trim());
+  if(field==='lot') _elxStampExp(row);
   _elxUpdateTotals(idx);
   if(commit){ try{ _ediSaveEDI(); }catch(e){} }
 }
@@ -7459,6 +7466,7 @@ function _elxDbSet(idx, ri, field, val){
   // refreshes on blur via onchange, so typing is never interrupted mid-keystroke).
   if(field==='sku'){ const m=_elxMaster(String(val==null?'':val).trim());
     r.unknownSku=!m; r.productId=(m&&m[0])?m[0]:''; r.cpp=(m&&m[3]!=null)?m[3]:''; r.net=(m&&m[1]!=null)?m[1]:''; r.gross=(m&&m[2]!=null)?m[2]:''; }
+  if(field==='lot') _elxStampExp(r);
   try{ _ediSave(); }catch(e){}
 }
 // Refresh the staging display (Product ID / Pallets / Split count) after an edit
@@ -7505,6 +7513,7 @@ function _elxDelBravoSplit(idx){
       const n=(cpp&&ca)?Math.round(ca/cpp):0;
       const line={ sku:r.sku, productId:r.productId||((m&&m[0])?m[0]:''), lot:r.lot,
         pcs:(cpp||''), net:(r.net===''?'':r.net), gross:(r.gross===''?'':r.gross), expDate:r.expDate||'', unknownSku:!m };
+      _elxStampExp(line);
       const reps=n>0?n:1;                          // at least one line if cases/master missing
       for(let k=0;k<reps;k++) lines.push(Object.assign({}, line));
     });
