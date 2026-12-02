@@ -331,7 +331,7 @@ function syncInventoryToFirebase() {
 // ─── AUTO-UPDATE ───────────────────────────────────────────
 // Publishes this build to Firebase; when a newer build is published elsewhere, open
 // clients hard-reload to pick it up (like the Dock Scheduler). BUMP APP_BUILD EVERY RELEASE.
-const APP_BUILD = 101;
+const APP_BUILD = 111;
 const VERSION_PATH = 'appVersion';
 // A downloaded copy opened as a local file (file://) is a TEST build. The LIVE app is served
 // over http(s). A test build NEVER publishes its version or auto-reloads, so opening it to
@@ -1182,9 +1182,13 @@ function recordImportStamp(type){
   state.importStamps[type] = rec;
   if (db) db.ref('importStamps/'+type).set(rec).catch(()=>{});
 }
-function ipStampHtml(type){
+function ipStampHtml(type, label){
   const s = (state.importStamps||{})[type];
-  return s && s.at ? '<div style="color:var(--accent);font-size:10px;margin-top:3px">Last import: '+new Date(s.at).toLocaleString()+(s.by?' \u00b7 '+s.by:'')+'</div>' : '';
+  return s && s.at ? '<div style="color:var(--accent);font-size:10px;margin-top:3px">'+(label||'Last import:')+' '+new Date(s.at).toLocaleString()+(s.by?' \u00b7 '+s.by:'')+'</div>' : '';
+}
+function clearStampLine(){
+  const s=(state.importStamps||{})['clear'];
+  return s && s.at ? '<div style="font-size:11px;color:var(--text2);margin:-4px 0 12px">\uD83E\uDDF9 Inventory last cleared: '+new Date(s.at).toLocaleString()+(s.by?' \u00b7 '+s.by:'')+'</div>' : '';
 }
 function importedCustomersHtml(){
   const inv = (state.rawInventory&&state.rawInventory.length)?state.rawInventory:(state.inventory||[]); if(!inv.length) return '';
@@ -1217,7 +1221,7 @@ function showImport() {
           ${isAdmin() ? `
           <label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;padding:10px;border:1px solid var(--border);border-radius:6px;font-size:12px;">
             <input type="radio" name="itype" value="clear" style="margin-top:2px">
-            <div><div style="color:var(--danger);font-weight:bold">Clear All Inventory</div><div style="color:var(--text2);font-size:11px;">Remove all on-hand inventory and start fresh (keeps tickets) — Admin only</div></div>
+            <div style="flex:1"><div style="color:var(--danger);font-weight:bold">Clear All Inventory</div><div style="color:var(--text2);font-size:11px;">Remove all on-hand inventory and start fresh (keeps tickets) — Admin only</div>${ipStampHtml('clear','Last cleared:')}</div>
           </label>` : ''}
         </div>
         <button class="btn btn-primary" onclick="triggerImport()" style="width:100%">Choose File →</button>
@@ -1285,6 +1289,7 @@ function exportQtyGuide() {
   showAlert('✓ Exported '+data.length+' SKUs'+(missing?(' — '+missing+' still need a pallet qty'):'')+'. Edit and re-import as QTY Guide File.', 'success');
 }
 
+window._dlWB=function(wb,filename,writer){var W=writer||XLSX;try{var buf=W.write(wb,{type:'array',bookType:'xlsx'});var blob=new Blob([buf],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=filename;a.rel='noopener';document.body.appendChild(a);a.click();setTimeout(function(){try{URL.revokeObjectURL(a.href);a.remove();}catch(e){}},1500);return true;}catch(e){try{W.writeFile(wb,filename);}catch(_){}return false;}};
 function exportInventoryExcel() {
   const src = state.rawInventory.length ? state.rawInventory : state.inventory;
   if (!src.length) { showAlert('No inventory to export — import a daily inventory file first.', 'warning'); return; }
@@ -1326,6 +1331,7 @@ function triggerImport() {
     try { localStorage.setItem('pickflow_inv','[]'); localStorage.setItem('pickflow_rawinv','[]'); } catch(e){}
     buildHelper();
     if (db) { db.ref('inventory').set([]).catch(()=>{}); db.ref('rawInventory').set([]).catch(()=>{}); }
+    recordImportStamp('clear');
     closeModal();
     showAlert('✓ All inventory cleared. Re-import each customer\'s file.','success');
     showDashboard();
@@ -1762,7 +1768,7 @@ function nxExport(){
   const wb=XLSX.utils.book_new();
   wb.SheetNames.push('Sheet1'); wb.Sheets['Sheet1']=ws;
   const po=nxGv('nx-po').trim()||'NEXUS';
-  XLSX.writeFile(wb,`Nexus_EDI_${po}_${expDate.getFullYear()}${String(expDate.getMonth()+1).padStart(2,'0')}${String(expDate.getDate()).padStart(2,'0')}.xlsx`);
+  _dlWB(wb,`Nexus_EDI_${po}_${expDate.getFullYear()}${String(expDate.getMonth()+1).padStart(2,'0')}${String(expDate.getDate()).padStart(2,'0')}.xlsx`);
   nxStatus('EDI file exported','var(--accent2)');
 }
 
@@ -2265,7 +2271,8 @@ function showDashboard() {
       <div class="stat-card"><div class="stat-label">Available Locations</div><div class="stat-value">${totalLocs}</div></div>
       <div class="stat-card"><div class="stat-label">Total Pallets Avail</div><div class="stat-value yellow">${totalPallets}</div></div>
     </div>
-    <div class="section-title" style="margin-bottom:8px">OPEN TICKETS</div>
+    ${clearStampLine()}
+        <div class="section-title" style="margin-bottom:8px">OPEN TICKETS</div>
     </div>
     <div style="flex:1;min-height:0;overflow-y:auto;padding-right:4px">
     ${state.tickets.length===0
@@ -3252,6 +3259,15 @@ function isReceivingLoc(loc){
   const s = String(loc==null?'':loc).trim().toUpperCase();
   return s.indexOf('RRSTG')>=0 || s.indexOf('TRSTG')>=0;
 }
+// Inventory accuracy (available-stock %) scoped to one customer — used by the by-customer
+// cycle-count report. Mirrors inventoryAccuracyStats but only over that customer's rolls.
+function _ccCustInvAcc(cust){
+  var inv=(state.inventory||[]).filter(function(r){ return (r.customer||'').trim()===cust; });
+  if(!inv.length) return null;
+  var ghost=0,cc=0,total=inv.length;
+  inv.forEach(function(r){ var s=classifyRoll(r); if(s==='GHOST') ghost++; else if(s==='CYCLE COUNT') cc++; });
+  return total>0 ? (total-ghost-cc)/total*100 : null;
+}
 function inventoryAccuracyStats(excludeStaging) {
   // Use the FULL inventory set. 6049 keeps every row (incl. cycle-count/ghost/excluded
   // locations) in rawInventory; state.inventory is the picking-filtered subset and would
@@ -3278,7 +3294,7 @@ function saveCycleCount() {
   const id = 'CC-'+new Date().toLocaleDateString('en-US',{month:'2-digit',day:'2-digit',year:'2-digit'}).replace(/\//g,'')+'-'+Date.now().toString().slice(-4);
   const counterName = ((document.getElementById('cc-counter-name')||{}).value||'').trim();
   window._ccCounterName = counterName; // remember for the next count's prefill
-  const session = { id, createdAt:Date.now(), status:'pending', countedBy:state.currentUser?state.currentUser.name:'Unknown', counterName:counterName, locations:window._ccLocations||[], entries, adjustments:[] };
+  const session = { id, createdAt:Date.now(), status:'pending', countedBy:state.currentUser?state.currentUser.name:'Unknown', counterName:counterName, locations:window._ccLocations||[], customers:_ccCustomersForLocs(window._ccLocations||[]), entries, adjustments:[] };
   if (db) db.ref('cycleCount6049/'+id).set(session).catch(()=>{});
   window._ccLastSession = session;
   loadCCHistory();
@@ -3289,6 +3305,15 @@ function saveCycleCount() {
 function ccMonthKey(ts) { const d = new Date(ts); return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0'); }
 function ccMonthLabel(key) { const p = key.split('-'); return new Date(+p[0], +p[1]-1, 1).toLocaleDateString('en-US',{month:'long',year:'numeric'}); }
 function loadCCMonth(monthKey) { renderCCMonthList(monthKey); }
+// ── CYCLE COUNT — CUSTOMER TAGGING FOR THE REPORTING LIST ─────────────────────
+// Customers for a set of locations, from current inventory (the same location->customer
+// mapping the 'count by customer' generator uses). Stamped on each saved count.
+function _ccCustomersForLocs(locs){ var set={}, inv=state.inventory||[], want={}; (locs||[]).forEach(function(l){ want[l]=1; }); for(var i=0;i<inv.length;i++){ var r=inv[i]; if(r&&r.location&&want[r.location]){ var c=(r.customer||'').trim(); if(c) set[c]=1; } } return Object.keys(set); }
+// A saved count's customer(s): the stored list if present, else derived from its locations
+// via the current location->customer map (rebuilt by showCycleCountStart).
+function _ccSessionCustomers(s){ if(s && s.customers && s.customers.length) return s.customers; var map=window._ccLocCustomers||{}, set={}; (s&&s.locations||[]).forEach(function(loc){ var c=map[loc]; if(c) Object.keys(c).forEach(function(k){ set[k]=1; }); }); return Object.keys(set); }
+// Pipe-wrapped, lowercased customer tag for a count card's data-cccust attribute.
+function _ccCustAttr(s){ var cs=_ccSessionCustomers(s); return cs.length ? ('|'+cs.map(function(c){return String(c).toLowerCase();}).join('|')+'|').replace(/"/g,'&quot;') : ''; }
 function renderCCMonthList(monthKey) {
   const el = document.getElementById('cc-month-list'); if (!el) return;
   const lbl = document.getElementById('cc-month-label');
@@ -3301,7 +3326,7 @@ function renderCCMonthList(monthKey) {
     const searchStr = (s.id+' '+(s.countedBy||'')+' '+locs.join(' ')).toLowerCase().replace(/"/g,'&quot;');
     const locsDisp = locs.length ? locs.join(', ').replace(/</g,'&lt;') : '';
     return `
-    <div data-ccsearch="${searchStr}" style="padding:9px 8px;border:1px solid var(--border);border-radius:6px;margin-bottom:6px;font-size:12px">
+    <div data-ccsearch="${searchStr}" data-cccust="${_ccCustAttr(s)}" style="padding:9px 8px;border:1px solid var(--border);border-radius:6px;margin-bottom:6px;font-size:12px">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:4px">
         <span style="font-weight:bold;color:var(--accent);cursor:pointer" onclick="viewCCSession('${s.id}')">${s.id}</span>
         ${(!isArchived && isAdmin())?`<button onclick="confirmDeleteSession('${s.id}')" style="background:none;border:none;color:var(--danger);cursor:pointer;font-size:13px;padding:0">✕</button>`:(isArchived?`<span style="font-size:9px;color:var(--text2);letter-spacing:1px">ARCHIVED</span>`:'')}
@@ -3316,8 +3341,12 @@ function renderCCMonthList(monthKey) {
 // Filter the monthly counts sidebar by session #, counter name, or location code.
 function filterCCMonthList(){
   var q=((document.getElementById('cc-month-search')||{}).value||'').toLowerCase().trim();
+  var cust=((document.getElementById('cc-month-cust')||{}).value||'__all__');
+  var cq=(cust==='__all__')?null:('|'+cust.toLowerCase()+'|');
   document.querySelectorAll('#cc-month-list [data-ccsearch]').forEach(function(card){
-    card.style.display = (!q || card.getAttribute('data-ccsearch').indexOf(q)!==-1) ? '' : 'none';
+    var textOk=(!q || card.getAttribute('data-ccsearch').indexOf(q)!==-1);
+    var custOk=(!cq || (card.getAttribute('data-cccust')||'').indexOf(cq)!==-1);
+    card.style.display = (textOk && custOk) ? '' : 'none';
   });
 }
 
@@ -3682,7 +3711,13 @@ function showCycleCountStart() {
           <div style="font-size:11px;color:var(--text2);letter-spacing:1px;font-weight:bold">COUNTS — <span id="cc-month-label"></span></div>
           <select id="cc-month-select" onchange="loadCCMonth(this.value)" style="background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:4px 8px;color:var(--text);font-family:var(--font);font-size:11px;outline:none">${ccMonthOpts}</select>
         </div>
-        <input type="text" id="cc-month-search" oninput="filterCCMonthList()" placeholder="Search counts — session #, counter, or location…" style="width:100%;box-sizing:border-box;background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:5px 9px;color:var(--text);font-family:var(--font);font-size:11px;outline:none;margin-bottom:8px">
+        <div style="display:flex;gap:6px;margin-bottom:8px">
+          <input type="text" id="cc-month-search" oninput="filterCCMonthList()" placeholder="Search counts — session #, counter, or location…" style="flex:1;min-width:0;box-sizing:border-box;background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:5px 9px;color:var(--text);font-family:var(--font);font-size:11px;outline:none">
+          <select id="cc-month-cust" onchange="filterCCMonthList()" title="Show only counts that include this customer" style="flex:1;min-width:0;box-sizing:border-box;background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:5px 9px;color:var(--text);font-family:var(--font);font-size:11px;outline:none">
+            <option value="__all__">All customers</option>
+            ${(()=>{ const cs=[...new Set(state.inventory.map(r=>(r.customer||'').trim()).filter(Boolean))].sort(); return cs.map(c=>'<option value="'+String(c).replace(/"/g,'&quot;')+'">'+String(c).replace(/</g,'&lt;')+'</option>').join(''); })()}
+          </select>
+        </div>
         <div id="cc-month-list" style="flex:1;min-height:0;overflow-y:auto;padding-right:2px">`;
 
     html += `</div></div></div>`;
@@ -4111,6 +4146,10 @@ function showCCTracker(monthKey) {
           ${monthKeys.map(k=>`<option value="${k}"${k===monthKey?' selected':''}>${ccMonthLabel(k)}${k===curKey?' (current)':''}</option>`).join('')}
         </select>
         <button class="btn" onclick="saveCCInvSnapshot('${monthKey}')" title="Capture the currently loaded inventory's accuracy as ${monthName}'s month-end snapshot" style="font-size:11px">📸 Save Inv Snapshot</button>
+        <select id="cc-tracker-cust" title="Filter the printed report by customer" style="font-size:11px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text);font-family:var(--font);outline:none">
+          <option value="__all__">All customers</option>
+          ${(()=>{ const cs=[...new Set(state.inventory.map(r=>(r.customer||'').trim()).filter(Boolean))].sort(); return cs.map(c=>'<option value="'+String(c).replace(/"/g,'&quot;')+'">'+String(c).replace(/</g,'&lt;')+'</option>').join(''); })()}
+        </select>
         <button class="btn" onclick="exportCCTrackerReport()" style="font-size:11px;background:var(--accent);color:#fff;border-color:var(--accent)">🖨 Print Report</button>
         <button class="btn" onclick="showCycleCountStart()" style="font-size:11px">← Back to Count</button>
       </div>
@@ -4212,10 +4251,17 @@ function exportCCTrackerReport() {
 
   const pctTxt = n => (isFinite(n) ? Math.round(n) : 0) + '%';
 
+  // Report customer scope (chosen in the tracker toolbar). '__all__' = every customer.
+  const custSel = (document.getElementById('cc-tracker-cust')||{}).value || '__all__';
+  const _filtered = custSel !== '__all__';
+  const _locCust = {}; (state.inventory||[]).forEach(function(r){ if(r&&r.location){ var c=(r.customer||'').trim(); if(c){ (_locCust[r.location]=_locCust[r.location]||{})[c]=1; } } });
+  const locInCust = function(loc){ return !_filtered || !!(_locCust[loc] && _locCust[loc][custSel]); };
+
   // Per-session results (accuracy + variance), mirroring the report screen's math.
   let aggLines = 0, aggAccurate = 0, aggExp = 0, aggAdj = 0, aggNet = 0, aggLocs = 0;
   const sessionRows = (T.sessions || []).map(s => {
-    s = Object.assign({}, s, { entries:(s.entries||[]).filter(e=>!isCCStaging(e.loc)), locations:(s.locations||[]).filter(l=>!isCCStaging(l)) });   // exclude -00 staging bins from report accuracy
+    s = Object.assign({}, s, { entries:(s.entries||[]).filter(e=>!isCCStaging(e.loc) && locInCust(e.loc)), locations:(s.locations||[]).filter(l=>!isCCStaging(l) && locInCust(l)) });   // exclude -00 staging bins + scope to the chosen customer
+    if (_filtered && !(s.locations.length || (s.entries && s.entries.length))) return null;   // nothing for this customer in this count
     const adjs   = s.adjustments || [];
     const getAdj = loc => adjs.find(a => a.loc === loc);
     const entries = s.entries || [];
@@ -4242,18 +4288,23 @@ function exportCCTrackerReport() {
       by: s.counterName || s.countedBy || '', locs, binPct, countPct, net,
       adjusted: (s.adjustments && s.adjustments.length) ? (s.adjustedBy || 'Yes') : '—'
     };
-  });
+  }).filter(Boolean);
   const aggBin   = aggLines > 0 ? (aggAccurate / aggLines * 100) : 100;
   const aggCount = aggExp   > 0 ? Math.max(0, (1 - aggAdj/aggExp) * 100) : 100;
 
+  const _counted = (T.countedLocs||[]).filter(locInCust);
+  const _uncounted = (T.uncountedLocs||[]).filter(locInCust);
+  const _totalLocs = _counted.length + _uncounted.length;
+  const _pct = _totalLocs ? Math.round(_counted.length/_totalLocs*100) : 0;
+  const _invAcc = _filtered ? _ccCustInvAcc(custSel) : T.invAcc;
   const cards = [
-    ['Total Locations', T.totalLocs],
-    ['Counted', T.countedLocs.length],
-    ['Remaining', T.uncountedLocs.length],
-    ['% Complete', T.pct + '%'],
+    ['Total Locations', _totalLocs],
+    ['Counted', _counted.length],
+    ['Remaining', _uncounted.length],
+    ['% Complete', _pct + '%'],
     ['Count Accuracy', pctTxt(aggCount)],
     ['Bin Accuracy', pctTxt(aggBin)],
-    ['Inventory Accuracy', (T.invAcc!=null ? T.invAcc.toFixed(1)+'%' : '—'), 'flex:0 0 auto;margin-left:auto;margin-right:auto;min-width:200px;text-align:center']
+    ['Inventory Accuracy', (_invAcc!=null ? _invAcc.toFixed(1)+'%' : '—'), 'flex:0 0 auto;margin-left:auto;margin-right:auto;min-width:200px;text-align:center']
   ].map(c => '<div class="card" style="'+(c[2]||'')+'"><div class="lbl">'+c[0]+'</div><div class="val">'+c[1]+'</div></div>').join('');
 
   const sessionTable = sessionRows.length
@@ -4284,8 +4335,8 @@ function exportCCTrackerReport() {
       </table>`
     : '<div class="muted" style="padding:10px 0">No cycle counts recorded this month.</div>';
 
-  const uncountedList = T.uncountedLocs.length
-    ? '<div class="loclist">' + T.uncountedLocs.map(l => '<span>'+l+'</span>').join('') + '</div>'
+  const uncountedList = _uncounted.length
+    ? '<div class="loclist">' + _uncounted.map(l => '<span>'+l+'</span>').join('') + '</div>'
     : '<div class="muted" style="padding:10px 0">All locations have been counted. ✔</div>';
 
   const doc = `<!doctype html><html><head><meta charset="utf-8">
@@ -4309,7 +4360,7 @@ function exportCCTrackerReport() {
       .loclist{display:flex;flex-wrap:wrap;gap:4px}
       .loclist span{border:1px solid #ddd;border-radius:4px;padding:2px 7px;font-size:11px}
       .bar{height:12px;background:#e5e5e5;border-radius:6px;overflow:hidden;margin:6px 0 16px}
-      .bar > div{height:100%;background:#1a9e7a;width:${T.pct}%}
+      .bar > div{height:100%;background:#1a9e7a;width:${_pct}%}
       .toolbar{margin-bottom:14px}
       .toolbar button{font:bold 12px Arial;padding:7px 16px;border:none;border-radius:6px;background:#1a9e7a;color:#fff;cursor:pointer}
       @media print{.noprint{display:none}body{margin:.5in}}
@@ -4317,12 +4368,13 @@ function exportCCTrackerReport() {
     <div class="toolbar noprint"><button onclick="window.print()">🖨 Print</button></div>
     <h1>PickFlow 6049 — Cycle Count Report</h1>
     <div class="sub">Fulton · ${T.monthName} · Generated ${new Date(T.generatedAt).toLocaleString()}</div>
+    ${_filtered ? ('<div class="sub" style="font-weight:bold;color:#1a5276;margin-top:-8px">Customer: '+String(custSel).replace(/</g,'&lt;')+'</div>') : ''}
     <div class="cards">${cards}</div>
     <div class="bar"><div></div></div>
     <div class="sub">${T.passedWorkDays}/${T.totalWorkDays} work days elapsed · ${T.remainWorkDays} remaining</div>
     <h2>Count Sessions</h2>
     ${sessionTable}
-    <h2>Not Yet Counted (${T.uncountedLocs.length})</h2>
+    <h2>Not Yet Counted (${_uncounted.length})</h2>
     ${uncountedList}
     </body></html>`;
 
@@ -6919,7 +6971,7 @@ function _elxExport(idx){
   for(let k=0;k<load.rows.length;k++){ const ref=XLSX.utils.encode_cell({r:8+k,c:11}); if(ws[ref]){ ws[ref].t='n'; ws[ref].z='m/d/yy'; } }
   const wb=XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
   const fnid = load.po || load.order || 'export';
-  XLSX.writeFile(wb, 'EDI_Electrolit_'+fnid+'.xlsx');
+  _dlWB(wb, 'EDI_Electrolit_'+fnid+'.xlsx');
   showAlert('✓ Exported EDI_Electrolit_'+fnid+'.xlsx — '+load.rows.length+' lines','success');
 }
 // ── Electrolit screen + render ────────────────────────────────────────────────
@@ -7198,6 +7250,14 @@ function showEdi(){
       </div>
       <input type="file" id="lar-file-input" accept=".pdf" style="display:none" onchange="_larImport(event)">
     </div>
+    <div class="ticket-form" style="margin-bottom:14px;border:1px solid var(--accent)">
+      <div style="font-size:12px;font-weight:bold;letter-spacing:1px;color:var(--accent);margin-bottom:6px">📄 PISA LISTA DE EMPAQUE — Packing List (text PDF · no scan)</div>
+      <div id="pisa-drop" ondragover="event.preventDefault();this.style.borderColor='#2e7d32'" ondragleave="this.style.borderColor=''" ondrop="event.preventDefault();this.style.borderColor='';_elxPisaImport({target:{files:event.dataTransfer.files}})" onclick="document.getElementById('pisa-file-input').click()"
+           style="border:1.5px dashed var(--border);border-radius:6px;padding:12px;text-align:center;color:var(--text2);cursor:pointer;font-size:12px">
+        Drop or click to import the PISA / Rehidratación Total packing list PDF — one Del Bravo load, then verify &amp; Split by PO
+      </div>
+      <input type="file" id="pisa-file-input" accept=".pdf" style="display:none" onchange="_elxPisaImport(event)">
+    </div>
     <div style="display:flex;justify-content:flex-end;margin-bottom:10px">
       <button onclick="_elxNewOrder()" title="Add a blank order to fill in manually (same fields as a dragged PDF)" style="background:#2e7d32;color:#fff;border:none;border-radius:6px;padding:7px 16px;cursor:pointer;font-size:12px;font-weight:700">+ New Order</button>
     </div>
@@ -7302,6 +7362,7 @@ function renderElxLoads(){
   const G='#2e7d32';
   const loadsHtml = loads.map(function(load, idx){
     if(load.source==='delbravo') return _elxRenderDelBravo(idx, load);
+    if(load.source==='pisa') return _elxRenderPisa(idx, load);
     const rows = load.rows || [];
     const detailId = 'elx-detail-'+idx;
     const unknown = rows.filter(function(r){return r.unknownSku;}).length;
@@ -7431,6 +7492,176 @@ function _elxDelBravoParse(lines){
   return { order:order, truck:truck, palletQty:palletQty, items:items };
 }
 // Build the editable staging load (one row per BOL line; NOT yet exploded).
+
+// ═══ PISA "LISTA DE EMPAQUE" packing-slip reader (TEXT PDF) → PARENT inbound w/ PO children ═══
+// Rehidratación Total / PISA packing lists are TEXT PDFs, read via the PDF text layer
+// (ediExtractPdfLines) — NO OCR. One packing list = one PARENT inbound (the trailer): shared
+// Receiver + Equipment (trailer / seal). Inside it, each PO / invoice is a CHILD load with its
+// own pallets. Each child exports its own EDI file; the parent can export them all at once.
+// Pallets explode from boxes ÷ cases-per-pallet (master), and each lot decodes its exp via the batch legend.
+function _elxPisaParse(lines){
+  var arr=(lines||[]).map(String), blob=arr.join('\n');
+  function f(re){ var m=blob.match(re); return m?m[1].trim():''; }
+  var truck=f(/TRUCK\s*#\s*([A-Za-z0-9 ]+?)\s*(?:\n|SELLO|$)/i);
+  var seal=f(/SELLO\s*\/\s*SEAL\s+([A-Z0-9, ]+?)\s*(?:\n|DT\b|$)/i);
+  var receiver=f(/GOODS FOR[\s\S]{0,80}?\b\d{6,}\s*-\s*([A-Za-z][A-Za-z0-9 .,&'-]+?)\s*(?:\n|$)/i);
+  var palletQty=parseInt(f(/No\.?\s*Skids\s*(\d+)/i)||'0',10)||0;
+  var items=[];
+  arr.forEach(function(l){
+    var skm=l.match(/\b(40\d{5})\b/); if(!skm) return;                 // 7-digit Electrolit item code
+    var rng=l.match(/^\s*(\d+)(?:\s*-\s*(\d+))?\b/); if(!rng) return;   // leading pallet range "1-9" / "81"
+    var start=parseInt(rng[1],10), end=rng[2]?parseInt(rng[2],10):start, pallets=(end>=start)?(end-start+1):1;
+    var before=l.slice(0, l.indexOf(skm[1])), nums=before.match(/\d[\d,]*/g)||[];
+    var cases=nums.length?Math.round(parseFloat(nums[nums.length-1].replace(/,/g,''))||0):0;  // Boxes = cases
+    var lot=(l.match(/\b([A-Z]{1,3}\d{2}[A-Z]\d{3,5}[A-Z]?)\b/)||[])[1]||'';                    // Lote e.g. RT26S1218
+    var invm=l.match(/\b(\d{8})\b/g), inv=invm?invm[invm.length-1]:'';                          // Invoice e.g. 60044970
+    var snap=(typeof _elxSnapSku==='function')?_elxSnapSku(skm[1]):{sku:skm[1],unknown:!(typeof _elxMaster==='function'&&_elxMaster(skm[1]))};
+    items.push({ sku:snap.sku, unknownSku:snap.unknown, lot:lot, inv:inv, cases:cases, exp:'', pallets:pallets });
+  });
+  return { receiver:receiver, truck:truck, seal:seal, palletQty:palletQty, items:items };
+}
+function _elxPisaIsDoc(lines){ var b=(lines||[]).join(' ').toUpperCase(); return /LISTA DE EMPAQUE/.test(b) || /PACKAGE\s*\/\s*WEIGHT-?LIST/.test(b); }
+// Bridge the small naming gap between 6049 (_ediSave/showEdi/_ediStampLoad) and the 6021 port.
+function _elxPisaSave(){ return (typeof _elxEdiSave==='function'?_elxEdiSave:_ediSave)(); }
+function _elxPisaShow(){ return (typeof showElxEdi==='function'?showElxEdi:showEdi)(); }
+function _elxPisaStamp(l){ try{ return (typeof _elxEdiStampLoad==='function'?_elxEdiStampLoad:_ediStampLoad)(l); }catch(e){ return l; } }
+// Build the per-pallet rows (one row per pallet) for the whole shipment, each tagged with its PO.
+function _elxPisaRows(parsed){
+  var rows=[];
+  (parsed.items||[]).forEach(function(it){
+    var m=(typeof _elxMaster==='function')?_elxMaster(it.sku):null;
+    var cpp=(m&&m[3]!=null)?m[3]:0, pid=(m&&m[0])?m[0]:'', net=(m&&m[1]!=null)?m[1]:'', gross=(m&&m[2]!=null)?m[2]:'';
+    var n=(cpp&&it.cases)?Math.round(it.cases/cpp):(it.pallets||1); if(!n) n=it.pallets||1;
+    for(var k=0;k<n;k++){
+      var row={ sku:it.sku, productId:pid, lot:it.lot, po:it.inv, pcs:(cpp||''), net:(net==null?'':net), gross:(gross==null?'':gross), unknownSku:it.unknownSku };
+      if(typeof _elxStampExp==='function') _elxStampExp(row);
+      rows.push(row);
+    }
+  });
+  return rows;
+}
+function _elxPisaImport(ev){
+  var f=ev&&ev.target&&ev.target.files&&ev.target.files[0]; if(ev&&ev.target) ev.target.value='';
+  if(!f) return;
+  try{ showAlert('Reading packing list '+f.name+'…','info'); }catch(e){}
+  var reader=new FileReader();
+  reader.onload=function(e){
+    Promise.resolve(ediExtractPdfLines(e.target.result)).then(function(lines){
+      if(!_elxPisaIsDoc(lines)){ showAlert('That PDF does not look like a PISA Lista de Empaque packing list.','warning'); return; }
+      var parsed=_elxPisaParse(lines);
+      var rows=_elxPisaRows(parsed);
+      if(!rows.length){ showAlert('No pallet rows found in the packing list PDF.','danger'); return; }
+      var pos={}; rows.forEach(function(r){ if(r.po) pos[r.po]=1; });
+      var load={ source:'pisa', createdAt:Date.now(), order:'', palletQty:parsed.palletQty,
+        header:{ receiver:parsed.receiver||'', truck:parsed.truck||'', seal:parsed.seal||'' }, rows:rows };
+      _elxPisaStamp(load);
+      window._elxLoads=window._elxLoads||[]; window._elxLoads.push(load);
+      _elxPisaSave(); _elxPisaShow();
+      try{ showAlert('✓ Packing list '+f.name+' read — 1 inbound (Trailer '+(parsed.truck||'?')+') · '+Object.keys(pos).length+' PO child load(s) · '+rows.length+' pallets.','success'); }catch(e2){}
+    }).catch(function(err){ try{console.error(err);}catch(_){ } try{ showAlert('Could not read the packing list PDF — '+((err&&err.message)||err),'danger'); }catch(_2){} });
+  };
+  reader.onerror=function(){ try{ showAlert('Could not read the file.','danger'); }catch(e){} };
+  reader.readAsArrayBuffer(f);
+}
+// ── PISA parent/child rendering ──────────────────────────────────────────────
+function _pisaToggle(id){ var e=document.getElementById(id); if(e) e.style.display=(e.style.display==='none'||!e.style.display)?'block':'none'; }
+function _elxPisaSetHdr(idx,key,val){ var l=(window._elxLoads||[])[idx]; if(!l) return; l.header=l.header||{}; l.header[key]=val; try{_elxPisaSave();}catch(e){} }
+function _pisaField(idx,key,label,val){
+  return '<div style="flex:1;min-width:150px"><div style="font-size:9px;color:var(--text2);text-transform:uppercase;letter-spacing:1px;margin-bottom:3px">'+label+'</div>'
+    +'<input value="'+String(val||'').replace(/"/g,'&quot;')+'" oninput="_elxPisaSetHdr('+idx+',\''+key+'\',this.value)" '
+    +'style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--border);border-radius:5px;padding:5px 8px;color:var(--text);font-family:var(--font);font-size:12px;outline:none"></div>';
+}
+function _pisaSerToDate(s){ if(!s) return ''; var d=new Date((s-25569)*86400000); return (d.getUTCMonth()+1)+'/'+d.getUTCDate()+'/'+d.getUTCFullYear(); }
+function _elxRenderPisa(idx, load){
+  var G='#2e7d32', rows=load.rows||[], H=load.header||{};
+  var byPo={}, order=[];
+  rows.forEach(function(r){ var p=r.po||'(no PO)'; if(!(p in byPo)){ byPo[p]=[]; order.push(p); } byPo[p].push(r); });
+  var h='<div style="border:1px solid '+G+';border-radius:8px;margin-bottom:12px;overflow:hidden">';
+  h+='<div style="background:rgba(46,125,50,0.08);padding:10px 14px;border-bottom:1px solid '+G+'">';
+  h+='<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">';
+  h+='<div style="font-weight:bold;color:'+G+';font-size:14px;white-space:nowrap">📦 Inbound · Trailer '+(String(H.truck||'—').replace(/</g,'&lt;'))+'</div>';
+  h+='<span style="font-size:11px;color:var(--text2)">'+order.length+' PO'+(order.length!==1?'s':'')+' · '+rows.length+' pallets</span>';
+  h+='<div style="flex:1"></div>';
+  h+='<button onclick="_elxExportPisaAll('+idx+')" title="Export an EDI file for every PO at once" style="background:'+G+';color:#fff;border:none;border-radius:5px;padding:6px 14px;cursor:pointer;font-size:11px;font-weight:700">⬇ Export All POs</button>';
+  h+='<button onclick="_elxDeletePisa('+idx+')" title="Remove this inbound" style="background:none;border:none;color:var(--danger);cursor:pointer;font-size:16px;line-height:1">✕</button>';
+  h+='</div>';
+  h+='<div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:8px">'+_pisaField(idx,'receiver','Receiver',H.receiver)+_pisaField(idx,'truck','Trailer / Equipment',H.truck)+_pisaField(idx,'seal','Seal',H.seal)+_pisaField(idx,'invoice','Invoice #',H.invoice)+'</div>';
+  h+='</div><div style="padding:8px 10px">';
+  order.forEach(function(po){
+    var prs=byPo[po], cid='pisa-'+idx+'-'+String(po).replace(/[^a-z0-9]/gi,'_');
+    var skus=[...new Set(prs.map(function(r){return r.sku;}))];
+    h+='<div style="border:1px solid var(--border);border-radius:6px;margin-bottom:6px;overflow:hidden">';
+    h+='<div style="display:flex;align-items:center;gap:10px;padding:8px 12px;background:var(--surface2)">';
+    h+='<span style="font-weight:bold;color:var(--accent)">PO '+String(po).replace(/</g,'&lt;')+'</span>';
+    h+='<span style="font-size:11px;color:var(--text2)">'+prs.length+' pallets · '+skus.join(', ')+'</span>';
+    h+='<div style="flex:1"></div>';
+    h+='<button onclick="_pisaToggle(\''+cid+'\')" style="background:none;border:1px solid var(--border);border-radius:5px;padding:4px 10px;cursor:pointer;font-size:10px;color:var(--text)">Lines</button>';
+    h+='<button onclick="_elxExportPisaChild('+idx+',\''+po+'\')" title="Export this PO\'s EDI file" style="background:'+G+';color:#fff;border:none;border-radius:5px;padding:5px 12px;cursor:pointer;font-size:11px;font-weight:700">Export</button>';
+    h+='</div>';
+    h+='<div id="'+cid+'" style="display:none;padding:6px 10px">';
+    h+='<table class="data-table" style="width:100%;font-size:11px"><thead><tr><th style="text-align:left">SKU</th><th style="text-align:left">Product</th><th style="text-align:left">Lot</th><th style="text-align:right">Pallets</th><th style="text-align:left">Exp</th></tr></thead><tbody>';
+    var g2={}, o2=[];
+    prs.forEach(function(r){ var k=r.sku+'|'+r.lot; if(!(k in g2)){ g2[k]={sku:r.sku,productId:r.productId,lot:r.lot,n:0,exp:r.expSerial}; o2.push(k); } g2[k].n++; });
+    o2.forEach(function(k){ var e=g2[k]; h+='<tr><td>'+e.sku+'</td><td style="font-size:10px">'+(String(e.productId||'').replace(/</g,'&lt;'))+'</td><td>'+(e.lot||'')+'</td><td style="text-align:right">'+e.n+'</td><td>'+_pisaSerToDate(e.exp)+'</td></tr>'; });
+    h+='</tbody></table></div></div>';
+  });
+  h+='</div></div>';
+  return h;
+}
+// Build one PO's export worksheet (shared by single-PO export and the zip-all export).
+function _elxPisaFileName(load, po){ var eq=String((load&&load.header&&load.header.truck)||'').replace(/[^A-Za-z0-9]+/g,''); return 'EDI_Electrolit_'+(eq?eq+'_':'')+po+'.xlsx'; }
+function _elxPisaChildWs(load, po){
+  var rows=(load.rows||[]).filter(function(r){ return String(r.po)===String(po); });
+  if(!rows.length) return null;
+  var H=load.header||{};
+  var sub={ po:po, order:'', header:{ receiver:H.receiver||'', invoice:(H.invoice||po), truck:H.truck||'' }, rows:rows };
+  var now=new Date(); var serial=Math.round(Date.UTC(now.getFullYear(),now.getMonth(),now.getDate())/86400000)+25569;
+  var aoa=_elxExportAoa(sub, serial);
+  var ws=XLSX.utils.aoa_to_sheet(aoa);
+  for(var k=0;k<rows.length;k++){ var ref=XLSX.utils.encode_cell({r:8+k,c:11}); if(ws[ref]){ ws[ref].t='n'; ws[ref].z='m/d/yy'; } }
+  return { ws:ws, rows:rows.length };
+}
+function _elxExportPisaChild(idx, po){
+  var load=(window._elxLoads||[])[idx]; if(!load) return;
+  var r=_elxPisaChildWs(load, po); if(!r){ showAlert('No lines for PO '+po+'.','warning'); return; }
+  var wb=XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, r.ws, 'Sheet1');
+  _dlWB(wb, _elxPisaFileName(load, po));   // single file → straight to Downloads (no Save As unless the browser is set to ask)
+  try{ showAlert('✓ Exported EDI_Electrolit_'+po+'.xlsx — '+r.rows+' lines','success'); }catch(e){}
+}
+function _ensureJsZip(){
+  if(window.JSZip) return Promise.resolve(window.JSZip);
+  return new Promise(function(res,rej){ var s=document.createElement('script'); s.src='https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js'; s.onload=function(){ res(window.JSZip); }; s.onerror=function(){ rej(new Error('zip library did not load')); }; document.head.appendChild(s); });
+}
+// Export EVERY PO at once as ONE download: a single .zip holding the separate per-PO EDI files.
+// One download = at most one prompt (and none if the browser isn't set to ask), instead of six.
+function _elxExportPisaAll(idx){
+  var load=(window._elxLoads||[])[idx]; if(!load) return;
+  var pos=[]; (load.rows||[]).forEach(function(r){ var p=String(r.po||''); if(p && pos.indexOf(p)<0) pos.push(p); });
+  if(!pos.length){ showAlert('No POs to export.','warning'); return; }
+  try{ showAlert('Packaging '+pos.length+' PO EDI file(s) into one download…','info'); }catch(e){}
+  _ensureJsZip().then(function(JSZip){
+    var zip=new JSZip();
+    pos.forEach(function(po){ var r=_elxPisaChildWs(load, po); if(!r) return; var wb=XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, r.ws, 'Sheet1'); var buf=XLSX.write(wb,{type:'array',bookType:'xlsx'}); zip.file(_elxPisaFileName(load, po), buf); });
+    return zip.generateAsync({type:'blob'});
+  }).then(function(blob){
+    var trailer=String((load.header&&load.header.truck)||'ALL').replace(/[^A-Za-z0-9]+/g,'_')||'ALL';
+    var a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='EDI_Electrolit_'+trailer+'.zip';
+    document.body.appendChild(a); a.click(); setTimeout(function(){ try{ URL.revokeObjectURL(a.href); a.remove(); }catch(e){} }, 1500);
+    try{ showAlert('✓ Exported '+pos.length+' PO file(s) in EDI_Electrolit_'+trailer+'.zip — one download to your Downloads folder.','success'); }catch(e){}
+  }).catch(function(err){
+    // Zip unavailable (offline CDN etc.) → fall back to separate downloads, staggered.
+    try{console.error(err);}catch(_){ }
+    try{ showAlert('Zip unavailable — downloading the '+pos.length+' files separately instead.','warning'); }catch(_2){}
+    pos.forEach(function(po,i){ setTimeout(function(){ _elxExportPisaChild(idx, po); }, i*500); });
+  });
+}
+      function _elxDeletePisa(idx){
+  var l=(window._elxLoads||[])[idx]; if(!l) return;
+  if(!confirm('Remove this inbound and all '+((l.rows||[]).length)+' pallet lines?')) return;
+  (window._elxLoads||[]).splice(idx,1); _elxPisaSave(); _elxPisaShow();
+}
+// ═══ END PISA PACKING-SLIP READER ═══
+
 function _elxBuildDelBravo(parsed, fileName){
   const rows=(parsed.items||[]).map(function(it){
     const m=_elxMaster(it.sku);
