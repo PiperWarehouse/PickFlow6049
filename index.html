@@ -331,7 +331,7 @@ function syncInventoryToFirebase() {
 // ─── AUTO-UPDATE ───────────────────────────────────────────
 // Publishes this build to Firebase; when a newer build is published elsewhere, open
 // clients hard-reload to pick it up (like the Dock Scheduler). BUMP APP_BUILD EVERY RELEASE.
-const APP_BUILD = 111;
+const APP_BUILD = 113;
 const VERSION_PATH = 'appVersion';
 // A downloaded copy opened as a local file (file://) is a TEST build. The LIVE app is served
 // over http(s). A test build NEVER publishes its version or auto-reloads, so opening it to
@@ -1288,6 +1288,69 @@ function exportQtyGuide() {
   const missing = data.filter(x => x['QTY PER PALLET']==='').length;
   showAlert('✓ Exported '+data.length+' SKUs'+(missing?(' — '+missing+' still need a pallet qty'):'')+'. Edit and re-import as QTY Guide File.', 'success');
 }
+
+/* ═══ EDI FILE PREVIEW (view the exact file on screen, no download / no side-effects) ═══ */
+window._ediShowPreview=function(name, wb){
+  try{
+    var ws=wb.Sheets[wb.SheetNames[0]];
+    var raw=XLSX.utils.sheet_to_html(ws,{editable:false});
+    var tbl=(raw.match(/<table[\s\S]*<\/table>/i)||[raw])[0];
+    var old=document.getElementById('_ediPvOverlay'); if(old) old.remove();
+    var ov=document.createElement('div'); ov.id='_ediPvOverlay';
+    ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:999999;display:flex;align-items:center;justify-content:center;padding:18px';
+    var card=document.createElement('div');
+    card.style.cssText='background:var(--surface,#fff);color:var(--text,#111);width:920px;max-width:96vw;max-height:90vh;border-radius:10px;box-shadow:0 12px 44px rgba(0,0,0,.45);display:flex;flex-direction:column;overflow:hidden';
+    var safe=String(name||'').replace(/&/g,'&amp;').replace(/</g,'&lt;');
+    card.innerHTML=
+      '<div style="padding:12px 16px;border-bottom:1px solid rgba(128,128,128,.3);display:flex;align-items:center;gap:10px;flex-wrap:wrap">'
+      +'<strong style="font-size:14px">👁 Preview — '+safe+'</strong>'
+      +'<span style="font-size:11px;opacity:.7;flex:1 1 220px">Exactly what the file contains. Nothing has been saved or marked exported.</span>'
+      +'<button onclick="_ediPvDownload()" style="background:var(--accent,#2563eb);color:#fff;border:none;border-radius:6px;padding:6px 14px;font-weight:700;cursor:pointer;font-size:12px">⬇ Download this file</button>'
+      +'<button onclick="_ediPvClose()" style="background:none;border:1px solid rgba(128,128,128,.5);color:inherit;border-radius:6px;padding:6px 12px;cursor:pointer;font-size:12px">Close</button>'
+      +'</div>'
+      +'<div style="padding:12px 16px;overflow:auto">'+tbl+'</div>';
+    ov.appendChild(card);
+    ov.addEventListener('click',function(e){ if(e.target===ov) _ediPvClose(); });
+    document.body.appendChild(ov);
+    var t=card.querySelector('table');
+    if(t){ t.style.cssText='border-collapse:collapse;font-size:11px;width:100%';
+      card.querySelectorAll('td,th').forEach(function(c){ c.style.cssText='border:1px solid rgba(128,128,128,.35);padding:2px 6px;white-space:nowrap'; }); }
+    window.__ediPvWB=wb; window.__ediPvName=name;
+  }catch(e){ try{console.error(e);}catch(_){ } try{ showAlert('Could not render the preview.','danger'); }catch(_2){} }
+};
+window._ediPvClose=function(){ var o=document.getElementById('_ediPvOverlay'); if(o) o.remove(); };
+window._ediPvDownload=function(){ try{ if(window.__ediPvWB) _dlWB(window.__ediPvWB, window.__ediPvName||'EDI_export.xlsx'); }catch(e){} _ediPvClose(); };
+/* Runs an export function in "preview mode": captures the workbook it would download,
+   and neutralises every side-effect (export stamps, Firebase saves, XDK email, success toast). */
+window._ediPreviewRun=function(exportFn){
+  var g=window, noop=function(){};
+  var keys=['_dlWB','_ediStampLoad','_ediSave','saveEDIExportStamp','_catXdkEmail','showEDIImportFile','_elxEdiSave','_elxEdiStampLoad','showAlert'];
+  var saved={}; keys.forEach(function(k){ saved[k]=g[k]; });
+  var stampKeys=['_ediStamps','_ediTRStamps','_ediDomtarStamps','_ediUPMStamps'];
+  var stampSnap={}; stampKeys.forEach(function(k){ if(g[k]&&typeof g[k]==='object') stampSnap[k]=Object.assign({},g[k]); });
+  var captured=null;
+  g._dlWB=function(wb,name){ captured={wb:wb,name:name}; return true; };
+  ['_ediStampLoad','_ediSave','saveEDIExportStamp','_catXdkEmail','showEDIImportFile','_elxEdiSave','_elxEdiStampLoad'].forEach(function(k){ if(typeof saved[k]==='function') g[k]=noop; });
+  if(typeof saved.showAlert==='function') g.showAlert=function(m,t){ if(t==='success') return; try{ return saved.showAlert(m,t); }catch(e){} };
+  var restore=function(){ keys.forEach(function(k){ if(saved[k]!==undefined) g[k]=saved[k]; }); stampKeys.forEach(function(k){ if(stampSnap[k]!==undefined) g[k]=stampSnap[k]; }); };
+  var fail=function(err){ restore(); try{console.error(err);}catch(_){ } try{ saved.showAlert&&saved.showAlert('Preview could not be built — check the required fields above.','warning'); }catch(_2){} };
+  var finish=function(){ restore(); if(captured&&captured.wb) _ediShowPreview(captured.name,captured.wb);
+    else { try{ saved.showAlert&&saved.showAlert('Nothing to preview — fill in the required fields above first.','warning'); }catch(e){} } };
+  var ret;
+  try{ ret=exportFn(); }catch(e){ return fail(e); }
+  if(ret&&typeof ret.then==='function') ret.then(finish,fail); else finish();
+};
+/* Per-tool preview wrappers (mirror each Export call; unused ones are harmless). */
+window._pvIPG=function(i){ _ediPreviewRun(function(){ return exportIPGLoad(i); }); };
+window._pvCat=function(i){ _ediPreviewRun(function(){ return exportCatalystLoad(i); }); };
+window._pvCatMergeLoad=function(gi,di){ _ediPreviewRun(function(){ return exportCatMergeLoad(gi,di); }); };
+window._pvUPM=function(i){ _ediPreviewRun(function(){ return exportUPMLoad(i); }); };
+window._pvDomtar=function(i){ _ediPreviewRun(function(){ return exportDomtarLoad(i); }); };
+window._pvTR=function(k){ _ediPreviewRun(function(){ return exportSingleTR(k); }); };
+window._pvHBH=function(i){ _ediPreviewRun(function(){ return exportSingleHBH(i); }); };
+window._pvSci=function(k){ _ediPreviewRun(function(){ return exportSingleSci(k); }); };
+window._pvElx=function(i){ _ediPreviewRun(function(){ return _elxExport(i); }); };
+window._pvPisaChild=function(i,po){ _ediPreviewRun(function(){ return _elxExportPisaChild(i,po); }); };
 
 window._dlWB=function(wb,filename,writer){var W=writer||XLSX;try{var buf=W.write(wb,{type:'array',bookType:'xlsx'});var blob=new Blob([buf],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=filename;a.rel='noopener';document.body.appendChild(a);a.click();setTimeout(function(){try{URL.revokeObjectURL(a.href);a.remove();}catch(e){}},1500);return true;}catch(e){try{W.writeFile(wb,filename);}catch(_){}return false;}};
 function exportInventoryExcel() {
@@ -7398,6 +7461,7 @@ function renderElxLoads(){
         +'<div style="flex:1;min-width:12px"></div>'
         +'<div style="text-align:right;white-space:nowrap;width:72px;flex:none"><div id="elx-hdrpcs-'+idx+'" style="font-weight:bold;color:'+G+';font-size:13px">'+totPcs+'</div><div style="font-size:10px;color:var(--text2)">pcs</div></div>'
         +'<button onclick="_elxAddRow('+idx+')" title="Add a blank line to this load" style="background:none;border:1.5px solid '+G+';color:'+G+';border-radius:5px;padding:5px 12px;cursor:pointer;font-size:11px;font-weight:700">+ Add Line</button>'
+        +'<button onclick="_pvElx('+idx+')" title="Preview on screen (no download)" style="background:none;border:1px solid '+G+';color:'+G+';border-radius:5px;padding:5px 14px;cursor:pointer;font-size:11px;font-weight:700;margin-right:4px">👁 Preview</button>'
         +'<button onclick="_elxExport('+idx+')" style="background:'+G+';color:#fff;border:none;border-radius:5px;padding:5px 14px;cursor:pointer;font-size:11px;font-weight:700">Export</button>'
         +'<button onclick="_elxDeleteLoad('+idx+')" title="Remove load" style="background:none;border:none;color:var(--danger);cursor:pointer;font-size:16px;padding:2px 4px">✕</button>'
         +'<button id="'+detailId+'-btn" onclick="toggleEDIDetail(&quot;'+detailId+'&quot;)" style="background:none;border:1px solid var(--border);border-radius:4px;color:var(--text2);cursor:pointer;font-size:11px;padding:2px 8px">▼</button>'
@@ -7526,17 +7590,40 @@ function _elxPisaSave(){ return (typeof _elxEdiSave==='function'?_elxEdiSave:_ed
 function _elxPisaShow(){ return (typeof showElxEdi==='function'?showElxEdi:showEdi)(); }
 function _elxPisaStamp(l){ try{ return (typeof _elxEdiStampLoad==='function'?_elxEdiStampLoad:_ediStampLoad)(l); }catch(e){ return l; } }
 // Build the per-pallet rows (one row per pallet) for the whole shipment, each tagged with its PO.
+function _elxScaleW(w, factor){ if(w===''||w==null) return ''; var v=(parseFloat(w)||0)*factor; return Math.round(v*1000)/1000; }
+// Per-pallet case counts for one line, PARTIAL-PALLET aware.
+// When P (the "No" pallet-range count) is supplied it is AUTHORITATIVE (PISA packing list):
+// the line's boxes are spread across exactly P pallets, a leftover becoming its own smaller pallet.
+// Without P the count is derived from boxes / cases-per-pallet (Del Bravo), remainder = a partial pallet.
+function _elxPalletCases(N, cpp, P){
+  N=Math.max(0, Math.round(N||0)); cpp=Math.max(0, cpp||0); var a=[], i;
+  if(P){ P=P||1;
+    if(P<=1){ a.push(N); return a; }
+    if(N % P === 0){ for(i=0;i<P;i++) a.push(N/P); return a; }
+    if(cpp>0){ var nf=Math.floor(N/cpp), rm=N-nf*cpp;
+      if(rm>0 && nf+1===P){ for(i=0;i<nf;i++) a.push(cpp); a.push(rm); return a; }
+      if(rm===0 && nf===P){ for(i=0;i<P;i++) a.push(cpp); return a; } }
+    var base=Math.floor(N/P), r=N-base*P; for(i=0;i<P;i++) a.push(base+(i<r?1:0)); return a;
+  }
+  if(cpp>0 && N>0){ var full=Math.floor(N/cpp), rem=N-full*cpp;
+    for(i=0;i<full;i++) a.push(cpp); if(rem>0) a.push(rem); return a.length?a:[N]; }
+  return N>0?[N]:[];
+}
 function _elxPisaRows(parsed){
   var rows=[];
   (parsed.items||[]).forEach(function(it){
     var m=(typeof _elxMaster==='function')?_elxMaster(it.sku):null;
-    var cpp=(m&&m[3]!=null)?m[3]:0, pid=(m&&m[0])?m[0]:'', net=(m&&m[1]!=null)?m[1]:'', gross=(m&&m[2]!=null)?m[2]:'';
-    var n=(cpp&&it.cases)?Math.round(it.cases/cpp):(it.pallets||1); if(!n) n=it.pallets||1;
-    for(var k=0;k<n;k++){
-      var row={ sku:it.sku, productId:pid, lot:it.lot, po:it.inv, pcs:(cpp||''), net:(net==null?'':net), gross:(gross==null?'':gross), unknownSku:it.unknownSku };
+    var cpp=(m&&m[3]!=null)?m[3]:0, pid=(m&&m[0])?m[0]:'', netF=(m&&m[1]!=null)?m[1]:'', grossF=(m&&m[2]!=null)?m[2]:'';
+    var P=it.pallets||1;                              // pallet COUNT from the "No" range (authoritative)
+    var per=_elxPalletCases(it.cases||0, cpp, P);     // per-pallet cases, partial-pallet aware
+    if(!per.length) per=[0];
+    per.forEach(function(boxes){
+      var factor=(cpp>0&&boxes)?(boxes/cpp):1;         // scale per-pallet weights for partial pallets
+      var row={ sku:it.sku, productId:pid, lot:it.lot, po:it.inv, pcs:(boxes||(cpp||'')),
+                net:_elxScaleW(netF, factor), gross:_elxScaleW(grossF, factor), unknownSku:it.unknownSku };
       if(typeof _elxStampExp==='function') _elxStampExp(row);
       rows.push(row);
-    }
+    });
   });
   return rows;
 }
@@ -7596,6 +7683,7 @@ function _elxRenderPisa(idx, load){
     h+='<span style="font-size:11px;color:var(--text2)">'+prs.length+' pallets · '+skus.join(', ')+'</span>';
     h+='<div style="flex:1"></div>';
     h+='<button onclick="_pisaToggle(\''+cid+'\')" style="background:none;border:1px solid var(--border);border-radius:5px;padding:4px 10px;cursor:pointer;font-size:10px;color:var(--text)">Lines</button>';
+    h+='<button onclick="_pvPisaChild('+idx+',\''+po+'\')" title="Preview on screen (no download)" style="background:none;border:1px solid '+G+';color:'+G+';border-radius:5px;padding:5px 12px;cursor:pointer;font-size:11px;font-weight:700;margin-right:4px">👁 Preview</button>';
     h+='<button onclick="_elxExportPisaChild('+idx+',\''+po+'\')" title="Export this PO\'s EDI file" style="background:'+G+';color:#fff;border:none;border-radius:5px;padding:5px 12px;cursor:pointer;font-size:11px;font-weight:700">Export</button>';
     h+='</div>';
     h+='<div id="'+cid+'" style="display:none;padding:6px 10px">';
@@ -7741,12 +7829,16 @@ function _elxDelBravoSplit(idx){
     const lines=[];
     groups[p].forEach(function(r){
       const m=_elxMaster(r.sku); const cpp=parseFloat(r.cpp)||(m&&m[3])||0; const ca=parseFloat(r.cases)||0;
-      const n=(cpp&&ca)?Math.round(ca/cpp):0;
-      const line={ sku:r.sku, productId:r.productId||((m&&m[0])?m[0]:''), lot:r.lot,
-        pcs:(cpp||''), net:(r.net===''?'':r.net), gross:(r.gross===''?'':r.gross), expDate:r.expDate||'', unknownSku:!m };
-      _elxStampExp(line);
-      const reps=n>0?n:1;                          // at least one line if cases/master missing
-      for(let k=0;k<reps;k++) lines.push(Object.assign({}, line));
+      const per=_elxPalletCases(ca, cpp);            // full pallets + a partial remainder pallet
+      const baseNet=(r.net===''?'':r.net), baseGross=(r.gross===''?'':r.gross);
+      const emit=function(boxes){
+        const factor=(cpp>0&&boxes)?(boxes/cpp):1;
+        const line={ sku:r.sku, productId:r.productId||((m&&m[0])?m[0]:''), lot:r.lot,
+          pcs:(boxes||(cpp||'')), net:_elxScaleW(baseNet, factor), gross:_elxScaleW(baseGross, factor),
+          expDate:r.expDate||'', unknownSku:!m };
+        _elxStampExp(line); lines.push(line);
+      };
+      if(per.length){ per.forEach(emit); } else { emit(0); }
     });
     return { order:load.order||'', po:(p==='(no PO)'?'':p), multiPo:false, pos:(p==='(no PO)'?[]:[p]),
       header:{ receiver:H.receiver||'', invoice:H.invoice||'', truck:H.truck||'' },
