@@ -331,7 +331,7 @@ function syncInventoryToFirebase() {
 // ─── AUTO-UPDATE ───────────────────────────────────────────
 // Publishes this build to Firebase; when a newer build is published elsewhere, open
 // clients hard-reload to pick it up (like the Dock Scheduler). BUMP APP_BUILD EVERY RELEASE.
-const APP_BUILD = 114;
+const APP_BUILD = 115;
 const VERSION_PATH = 'appVersion';
 // A downloaded copy opened as a local file (file://) is a TEST build. The LIVE app is served
 // over http(s). A test build NEVER publishes its version or auto-reloads, so opening it to
@@ -6776,7 +6776,7 @@ function _elxExportAoa(load, expDate){
     [],
     ['Receiver', H.receiver||'', null, 'Total Rolls', rows.length, null, null, 'Fraction  Decimal'],
     ['PO #', load.po||'', null, null, null, null, null, 0.5, 0.5],
-    ['Invoice #', H.invoice||''],
+    ['Invoice #', H.invoice||'6049'],  // default = receiving location (6049); manual Invoice # overrides
     ['Truck #', H.truck||'', null, null, null, null, null, 'Piper IBD Order #'],
     [],
     [],
@@ -7719,7 +7719,7 @@ function _elxPisaChildWs(load, po){
   var rows=(load.rows||[]).filter(function(r){ return String(r.po)===String(po); });
   if(!rows.length) return null;
   var H=load.header||{};
-  var sub={ po:po, order:'', header:{ receiver:H.receiver||'', invoice:(H.invoice||po), truck:H.truck||'' }, rows:rows };
+  var sub={ po:po, order:'', header:{ receiver:H.receiver||'', invoice:(H.invoice||''), truck:H.truck||'' }, rows:rows };
   var now=new Date(); var serial=Math.round(Date.UTC(now.getFullYear(),now.getMonth(),now.getDate())/86400000)+25569;
   var aoa=_elxExportAoa(sub, serial);
   var ws=XLSX.utils.aoa_to_sheet(aoa);
