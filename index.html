@@ -331,7 +331,7 @@ function syncInventoryToFirebase() {
 // ─── AUTO-UPDATE ───────────────────────────────────────────
 // Publishes this build to Firebase; when a newer build is published elsewhere, open
 // clients hard-reload to pick it up (like the Dock Scheduler). BUMP APP_BUILD EVERY RELEASE.
-const APP_BUILD = 113;
+const APP_BUILD = 114;
 const VERSION_PATH = 'appVersion';
 // A downloaded copy opened as a local file (file://) is a TEST build. The LIVE app is served
 // over http(s). A test build NEVER publishes its version or auto-reloads, so opening it to
@@ -7563,6 +7563,19 @@ function _elxDelBravoParse(lines){
 // Receiver + Equipment (trailer / seal). Inside it, each PO / invoice is a CHILD load with its
 // own pallets. Each child exports its own EDI file; the parent can export them all at once.
 // Pallets explode from boxes ÷ cases-per-pallet (master), and each lot decodes its exp via the batch legend.
+// Recover the real range-END when the PDF ran it into the Quantity column (no space between them).
+// A pallet number is <=3 digits; the Quantity is a whole number of cases (Boxes x pieces-per-case),
+// so the correct split is the prefix >= start whose remaining digits divide evenly by Boxes.
+function _elxUnmergeEnd(mergedStr, start, boxes){
+  var i, e, q, k;
+  for(i=1;i<mergedStr.length && i<=3;i++){
+    e=parseInt(mergedStr.slice(0,i),10); if(e<start) continue;
+    q=parseInt(mergedStr.slice(i),10);
+    if(boxes>0 && q>0 && q % boxes === 0){ k=q/boxes; if(k>=1 && k<=200) return e; }
+  }
+  for(i=1;i<mergedStr.length && i<=3;i++){ e=parseInt(mergedStr.slice(0,i),10); if(e>=start) return e; }
+  return start;
+}
 function _elxPisaParse(lines){
   var arr=(lines||[]).map(String), blob=arr.join('\n');
   function f(re){ var m=blob.match(re); return m?m[1].trim():''; }
@@ -7574,9 +7587,13 @@ function _elxPisaParse(lines){
   arr.forEach(function(l){
     var skm=l.match(/\b(40\d{5})\b/); if(!skm) return;                 // 7-digit Electrolit item code
     var rng=l.match(/^\s*(\d+)(?:\s*-\s*(\d+))?\b/); if(!rng) return;   // leading pallet range "1-9" / "81"
-    var start=parseInt(rng[1],10), end=rng[2]?parseInt(rng[2],10):start, pallets=(end>=start)?(end-start+1):1;
+    var start=parseInt(rng[1],10), end=rng[2]?parseInt(rng[2],10):start;
     var before=l.slice(0, l.indexOf(skm[1])), nums=before.match(/\d[\d,]*/g)||[];
     var cases=nums.length?Math.round(parseFloat(nums[nums.length-1].replace(/,/g,''))||0):0;  // Boxes = cases
+    // PDF text layer can fuse the range END to the Quantity with no space (e.g. "100-108"+"9180"
+    // -> "1089180"). A pallet # is <=3 digits and Quantity is a whole multiple of Boxes, so unmerge.
+    if(rng[2] && end>=1000) end=_elxUnmergeEnd(String(rng[2]), start, cases);
+    var pallets=(end>=start)?(end-start+1):1;
     var lot=(l.match(/\b([A-Z]{1,3}\d{2}[A-Z]\d{3,5}[A-Z]?)\b/)||[])[1]||'';                    // Lote e.g. RT26S1218
     var invm=l.match(/\b(\d{8})\b/g), inv=invm?invm[invm.length-1]:'';                          // Invoice e.g. 60044970
     var snap=(typeof _elxSnapSku==='function')?_elxSnapSku(skm[1]):{sku:skm[1],unknown:!(typeof _elxMaster==='function'&&_elxMaster(skm[1]))};
